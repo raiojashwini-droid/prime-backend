@@ -15,7 +15,8 @@ Prisma detects common AI-agent environments and blocks these commands until the 
 For an agent-run subprocess, Prisma accepts the exact consent text through:
 
 ```bash
-PRISMA_USER_CONSENT_FOR_DANGEROUS_AI_ACTION='<exact user consent message>' prisma migrate reset --force
+PRISMA_USER_CONSENT_FOR_DANGEROUS_AI_ACTION='<exact user consent message>' prisma migrate reset --force   
+
 
 ```
 
