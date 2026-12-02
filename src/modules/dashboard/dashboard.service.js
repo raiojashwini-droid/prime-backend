@@ -1,4 +1,5 @@
 const prisma = require('../../config/prisma');
+const notificationsService = require('../notifications/notifications.service');
 
 function getVehicleCategory(v) {
   const modelLower = (v.model || '').toLowerCase();
@@ -39,11 +40,7 @@ async function getDashboardData({ dateRange = 'This Month', vehicleFilter, drive
       _sum: { balance: true },
       where: { balance: { gt: 0 }, archived_at: null }
     }),
-    prisma.alert_history.findMany({
-      where: { resolved_at: null },
-      orderBy: { id: 'asc' },
-      take: 10
-    }),
+    notificationsService.getAlerts({ onlyUnresolved: true, sync: true }).catch(() => []),
     prisma.vehicles.findMany({
       where: { archived_at: null }
     }),
@@ -195,26 +192,26 @@ async function getDashboardData({ dateRange = 'This Month', vehicleFilter, drive
     benchmarkTarget: 85
   };
 
-  // 4. Important Alerts mapping
-  const formattedAlerts = alertsList.map((a) => {
+  // 4. Important Alerts mapping (live from MySQL alert_history & operational records)
+  const formattedAlerts = (alertsList || []).slice(0, 10).map((a) => {
+    const badgeMap = {
+      overdue_payments: 'Balance Due',
+      contract_ending: 'Expiring',
+      unpaid_tolls_tickets: 'Unpaid',
+      oil_change_due: 'Service Due',
+      document_expiry: 'Expiring',
+      unresolved_accidents: 'Claim Open',
+      vehicles_awaiting_inspection: 'Inspection'
+    };
     return {
-      id: Number(a.id),
+      id: a.rawId || a.id,
       title: a.title,
-      badge: 'Expiring',
+      badge: badgeMap[a.eventType] || 'Alert',
       severity: a.severity === 'danger' ? 'danger' : a.severity === 'warning' ? 'warning' : 'info',
-      message: a.message
+      message: a.message,
+      targetTab: a.targetTab || 'dashboard'
     };
   });
-
-  if (formattedAlerts.length === 0) {
-    formattedAlerts.push({
-      id: 1,
-      title: '1 Lease Contract Expires in 7 Days',
-      badge: 'Expiring',
-      severity: 'warning',
-      message: 'Rental contract RNT-2024-001 Monthly Lease Expiry'
-    });
-  }
 
   // 5. Upcoming Reminders from active contracts
   const upcomingReminders = [];

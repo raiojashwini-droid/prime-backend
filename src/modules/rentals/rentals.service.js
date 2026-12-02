@@ -11,18 +11,102 @@ function safeFormatDate(d, fallback = '2026-11-17') {
   return fallback;
 }
 
+function parseTermsMeta(terms) {
+  if (!terms) return {};
+  if (typeof terms === 'object') return { ...terms };
+  try {
+    return JSON.parse(terms);
+  } catch (e) {
+    return { notes: String(terms) };
+  }
+}
+
+function stripLargeImagesFromAgreementData(agreementData) {
+  if (!agreementData || typeof agreementData !== 'object') return null;
+  const { driverSignature, representativeSignature, ...rest } = agreementData;
+  return rest;
+}
+
+function buildTermsMeta(data = {}, existingMeta = {}) {
+  const sanitizedAgreementData = data.agreementData
+    ? stripLargeImagesFromAgreementData(data.agreementData)
+    : existingMeta.agreementData || null;
+
+  return {
+    ...existingMeta,
+    rentalType: data.rentalType || existingMeta.rentalType || 'Commercial Weekly',
+    pickupLocation: data.pickupLocation || existingMeta.pickupLocation || 'JFK Airport Fleet Hub',
+    dropoffLocation: data.dropoffLocation || existingMeta.dropoffLocation || 'Manhattan Financial Center',
+    paymentMethod: data.paymentMethod || existingMeta.paymentMethod || 'Corporate ACH',
+    paymentSchedule: data.paymentSchedule || data.paymentDueDay || existingMeta.paymentSchedule || 'Every Monday',
+    paymentDueDay: data.paymentDueDay || data.paymentSchedule || existingMeta.paymentDueDay || 'Every Monday',
+    mileageAllowance: data.mileageAllowance !== undefined ? Number(data.mileageAllowance) : (existingMeta.mileageAllowance || 0),
+    excessMileageRate: data.excessMileageRate !== undefined ? Number(data.excessMileageRate) : (existingMeta.excessMileageRate || 0.25),
+    approvedTerms: data.approvedTerms || existingMeta.approvedTerms || [],
+    discount: data.discount !== undefined ? Number(data.discount) : (existingMeta.discount ?? 0),
+    paymentStatus: data.paymentStatus || existingMeta.paymentStatus || null,
+    notes: data.notes !== undefined ? data.notes : (existingMeta.notes || ''),
+
+    // Handover / pickup metadata
+    pickupDateTime: data.pickupDateTime || existingMeta.pickupDateTime || null,
+    pickupFuelLevel: data.pickupFuelLevel || existingMeta.pickupFuelLevel || 'Full (100%)',
+    pickupCondition: data.pickupCondition || existingMeta.pickupCondition || 'Pristine / No visible damage',
+    pickupRemarks: data.pickupRemarks || existingMeta.pickupRemarks || null,
+    existingDamage: data.existingDamage || existingMeta.existingDamage || null,
+
+    // Agreement snapshot metadata (signature binary/data stays in rental_signatures)
+    agreementId: data.agreementId || existingMeta.agreementId || null,
+    agreementStatus: data.agreementStatus || existingMeta.agreementStatus || null,
+    signedAt: data.signedAt || existingMeta.signedAt || null,
+    agreementData: sanitizedAgreementData,
+
+    // Return / settlement audit metadata
+    returnDateTime: data.returnDateTime !== undefined ? data.returnDateTime : (existingMeta.returnDateTime ?? null),
+    returnOdometer: data.returnOdometer !== undefined ? Number(data.returnOdometer) : (existingMeta.returnOdometer ?? null),
+    returnFuelLevel: data.returnFuelLevel !== undefined ? data.returnFuelLevel : (existingMeta.returnFuelLevel ?? null),
+    returnCondition: data.returnCondition !== undefined ? data.returnCondition : (existingMeta.returnCondition ?? null),
+    returnRemarks: data.returnRemarks !== undefined ? data.returnRemarks : (existingMeta.returnRemarks ?? null),
+    returnStatus: data.returnStatus !== undefined ? data.returnStatus : (existingMeta.returnStatus ?? null),
+    hasDamage: data.hasDamage !== undefined ? Boolean(data.hasDamage) : Boolean(existingMeta.hasDamage),
+    damageNotes: data.damageNotes !== undefined ? data.damageNotes : (existingMeta.damageNotes || ''),
+    damageFee: data.damageFee !== undefined ? Number(data.damageFee) : (existingMeta.damageFee ?? 0),
+    distanceTravelled: data.distanceTravelled !== undefined ? Number(data.distanceTravelled) : (existingMeta.distanceTravelled ?? null),
+    settlementSummary: data.settlementSummary !== undefined ? data.settlementSummary : (existingMeta.settlementSummary ?? null),
+
+    // Amendment history log
+    amendmentHistory: Array.isArray(data.amendmentHistory)
+      ? data.amendmentHistory
+      : (Array.isArray(existingMeta.amendmentHistory) ? existingMeta.amendmentHistory : [])
+  };
+}
+
 function formatRental(r) {
   const v = r.vehicles;
   const d = r.drivers;
+  const signatures = Array.isArray(r.rental_signatures) ? r.rental_signatures : [];
+  const dbAmendments = Array.isArray(r.rental_amendments) ? r.rental_amendments : [];
 
   const vehicleName = v ? `${v.make} ${v.model} (${v.plate})` : 'Vehicle N/A';
   const driverName = d ? `${d.first_name} ${d.last_name}` : 'Driver N/A';
 
-  const weeklyRent = Number(r.weekly_rate) || 450.00;
-  const deposit = Number(r.deposit_amount) || 500.00;
-  const amount = Math.round(weeklyRent * 4);
+  const weeklyRent = (r.weekly_rate !== null && r.weekly_rate !== undefined) ? Number(r.weekly_rate) : 450.00;
+  const deposit = (r.deposit_amount !== null && r.deposit_amount !== undefined) ? Number(r.deposit_amount) : 500.00;
+
+  const startStr = safeFormatDate(r.start_date, '2026-11-17');
+  const endStr = safeFormatDate(r.end_date, '2026-12-01');
+
+  const meta = parseTermsMeta(r.terms);
+
+  const startDateObj = new Date(startStr);
+  const endDateObj = new Date(endStr);
+  const diffDays = (!isNaN(startDateObj.getTime()) && !isNaN(endDateObj.getTime()))
+    ? Math.max(1, Math.round((endDateObj - startDateObj) / (24 * 60 * 60 * 1000)))
+    : 7;
+  const weeks = Math.max(1, Math.ceil(diffDays / 7));
+  const amount = Math.round(weeklyRent * weeks);
   const tax = Math.round(amount * 0.08);
-  const total = amount + tax;
+  const discount = Number(meta.discount ?? 0);
+  const total = Math.max(0, amount + tax - discount);
 
   const reverseStatusMap = {
     draft: 'Draft',
@@ -34,25 +118,55 @@ function formatRental(r) {
   };
 
   const statusStr = reverseStatusMap[r.status] || 'Draft';
-  const agreementStatusStr = r.status === 'awaiting_signature'
+  const derivedAgreementStatus = r.status === 'awaiting_signature'
     ? 'Awaiting Signature'
     : r.status === 'draft'
       ? 'Draft'
       : 'Signed';
+  const agreementStatusStr = meta.agreementStatus || derivedAgreementStatus;
 
-  const startStr = safeFormatDate(r.start_date, '2026-11-17');
-  const endStr = safeFormatDate(r.end_date, '2026-12-01');
   const rawContract = r.contract_no ? String(r.contract_no) : `RNT-${String(r.id || 1001)}`;
   const agreementDigits = rawContract.replace(/[^0-9]/g, '').slice(-4) || '1001';
 
-  let meta = {};
-  if (r.terms) {
-    try {
-      meta = JSON.parse(r.terms);
-    } catch (e) {
-      meta = { notes: r.terms };
-    }
-  }
+  const driverSigRow = signatures.find((s) => s.signer_role === 'driver');
+  const repSigRow = signatures.find((s) => s.signer_role === 'owner' || s.signer_role === 'manager');
+
+  const hydratedDriverSig = driverSigRow?.signature_data || (agreementStatusStr === 'Signed' ? driverName : null);
+  const hydratedRepSig = repSigRow?.signature_data || (agreementStatusStr === 'Signed' ? 'Marcus Brody (Owner)' : null);
+  const hydratedSignedAt = driverSigRow?.signed_at
+    ? new Date(driverSigRow.signed_at).toISOString()
+    : (meta.signedAt || (agreementStatusStr === 'Signed' ? `${startStr}T09:15:00` : null));
+
+  const fallbackDbAmendments = dbAmendments.map((a) => ({
+    id: `AMD-${a.id}`,
+    amendedAt: a.created_at ? new Date(a.created_at).toISOString() : new Date().toISOString(),
+    amendedBy: 'Authorized Officer',
+    reason: a.reason || a.amendment_type || 'Contract amendment',
+    changes: [
+      ...(a.previous_end_date && a.new_end_date && safeFormatDate(a.previous_end_date) !== safeFormatDate(a.new_end_date)
+        ? [{ field: 'Contract End Date', oldVal: safeFormatDate(a.previous_end_date), newVal: safeFormatDate(a.new_end_date) }]
+        : []),
+      ...(a.previous_weekly_rate !== null && a.new_weekly_rate !== null && Number(a.previous_weekly_rate) !== Number(a.new_weekly_rate)
+        ? [{ field: 'Weekly Rate', oldVal: `$${Number(a.previous_weekly_rate)}`, newVal: `$${Number(a.new_weekly_rate)}` }]
+        : [])
+    ]
+  }));
+
+  const amendmentHistory = (Array.isArray(meta.amendmentHistory) && meta.amendmentHistory.length > 0)
+    ? meta.amendmentHistory
+    : fallbackDbAmendments;
+
+  const baseAgreementData = {
+    owner: 'PrimeRoute Fleet Operations',
+    renter: driverName,
+    license: d?.license_number || 'DL-PENDING',
+    vehicle: vehicleName,
+    vin: v?.vin || 'VIN-PENDING',
+    plate: v?.plate || 'PLATE-PENDING',
+    weeklyRent,
+    securityDeposit: deposit,
+    paymentDueDay: meta.paymentSchedule || meta.paymentDueDay || 'Every Monday'
+  };
 
   return {
     id: rawContract,
@@ -72,17 +186,18 @@ function formatRental(r) {
     amount,
     deposit,
     tax,
-    discount: 0,
+    discount,
     total,
-    paymentStatus: r.status === 'active' ? 'Paid' : 'Pending',
+    paymentStatus: meta.paymentStatus || (['active', 'renewed', 'completed'].includes(r.status) ? 'Paid' : 'Pending'),
     status: statusStr,
     paymentMethod: meta.paymentMethod || 'Corporate ACH',
     notes: meta.notes || (typeof r.terms === 'string' && !r.terms.startsWith('{') ? r.terms : 'Commercial fleet lease agreement.'),
-    pickupDateTime: `${startStr}T09:00:00`,
-    pickupOdometer: r.mileage_at_pickup || 24500,
-    pickupFuelLevel: 'Full (100%)',
-    pickupCondition: 'Pristine / No visible damage',
-    pickupRemarks: `Handover inspection verified with ${driverName}.`,
+    pickupDateTime: meta.pickupDateTime || `${startStr}T09:00:00`,
+    pickupOdometer: (r.mileage_at_pickup !== null && r.mileage_at_pickup !== undefined) ? Number(r.mileage_at_pickup) : 24500,
+    pickupFuelLevel: meta.pickupFuelLevel || 'Full (100%)',
+    pickupCondition: meta.pickupCondition || 'Pristine / No visible damage',
+    pickupRemarks: meta.pickupRemarks || `Handover inspection verified with ${driverName}.`,
+    existingDamage: meta.existingDamage || 'None documented',
     weeklyRent,
     paymentDueDay: meta.paymentSchedule || meta.paymentDueDay || 'Every Monday',
     securityDeposit: deposit,
@@ -91,58 +206,131 @@ function formatRental(r) {
     approvedTerms: meta.approvedTerms || [],
     agreementStatus: agreementStatusStr,
     agreementData: {
-      owner: 'PrimeRoute Fleet Operations',
-      renter: driverName,
-      license: d?.license_number || 'DL-PENDING',
-      vehicle: vehicleName,
-      vin: v?.vin || 'VIN-PENDING',
-      plate: v?.plate || 'PLATE-PENDING',
-      weeklyRent,
-      securityDeposit: deposit,
-      paymentDueDay: meta.paymentSchedule || meta.paymentDueDay || 'Every Monday'
+      ...baseAgreementData,
+      ...(meta.agreementData || {})
     },
-    driverSignature: driverName,
-    representativeSignature: 'Marcus Brody (Owner)',
-    signedAt: `${startStr}T09:15:00`,
-    agreementId: `AGR-${agreementDigits}`,
-    returnDateTime: null,
-    returnOdometer: null,
-    returnFuelLevel: null,
-    returnCondition: null,
-    returnRemarks: null,
-    returnStatus: 'Pending Return'
+    driverSignature: hydratedDriverSig,
+    representativeSignature: hydratedRepSig,
+    signedAt: hydratedSignedAt,
+    agreementId: meta.agreementId || `AGR-${agreementDigits}`,
+    returnDateTime: meta.returnDateTime || null,
+    returnOdometer: (r.mileage_at_return !== null && r.mileage_at_return !== undefined)
+      ? Number(r.mileage_at_return)
+      : (meta.returnOdometer ?? null),
+    returnFuelLevel: meta.returnFuelLevel || null,
+    returnCondition: meta.returnCondition || null,
+    returnRemarks: meta.returnRemarks || null,
+    returnStatus: meta.returnStatus || (r.status === 'completed' ? 'Returned & Settled' : 'Pending Return'),
+    hasDamage: Boolean(meta.hasDamage),
+    damageNotes: meta.damageNotes || '',
+    damageFee: meta.damageFee !== undefined ? Number(meta.damageFee) : 0,
+    distanceTravelled: meta.distanceTravelled !== undefined && meta.distanceTravelled !== null ? Number(meta.distanceTravelled) : null,
+    settlementSummary: meta.settlementSummary || null,
+    amendmentHistory
   };
 }
 
-async function getAllRentals() {
-  try {
-    const list = await prisma.rentals.findMany({
-      include: {
-        vehicles: true,
-        drivers: true
-      },
-      orderBy: { id: 'asc' }
-    });
+async function syncSignaturesForRental(rentalId, data, driverName, repName) {
+  if (!rentalId) return;
+  const signedAt = data.signedAt ? new Date(data.signedAt) : new Date();
+  const entries = [
+    { role: 'driver', sig: data.driverSignature, signerName: driverName || 'Driver' },
+    { role: 'owner', sig: data.representativeSignature, signerName: repName || 'PrimeRoute Representative' }
+  ];
 
-    return list.map(formatRental);
-  } catch (err) {
-    // Resilient fallback when a rental references an unseeded or missing vehicle ID
-    const rentals = await prisma.rentals.findMany({
-      orderBy: { id: 'asc' }
-    });
+  for (const entry of entries) {
+    if (!entry.sig || typeof entry.sig !== 'string') continue;
+    const existingSig = await prisma.rental_signatures.findFirst({
+      where: { rental_id: rentalId, signer_role: entry.role }
+    }).catch(() => null);
 
-    const drivers = await prisma.drivers.findMany().catch(() => []);
-    const driverMap = new Map(drivers.map((d) => [String(d.id), d]));
-
-    const vehicles = await prisma.vehicles.findMany().catch(() => []);
-    const vehicleMap = new Map(vehicles.map((v) => [String(v.id), v]));
-
-    return rentals.map((r) => {
-      const v = vehicleMap.get(String(r.vehicle_id)) || null;
-      const d = driverMap.get(String(r.driver_id)) || null;
-      return formatRental({ ...r, vehicles: v, drivers: d });
-    });
+    if (existingSig) {
+      await prisma.rental_signatures.update({
+        where: { id: existingSig.id },
+        data: {
+          signer_name: entry.signerName,
+          signature_data: entry.sig,
+          signed_at: signedAt,
+          updated_at: new Date()
+        }
+      }).catch(() => {});
+    } else {
+      await prisma.rental_signatures.create({
+        data: {
+          rental_id: rentalId,
+          signer_name: entry.signerName,
+          signer_role: entry.role,
+          signature_data: entry.sig,
+          signed_at: signedAt
+        }
+      }).catch(() => {});
+    }
   }
+}
+
+async function recordAmendmentIfPresent(existing, updates, existingMeta) {
+  const nextList = Array.isArray(updates.amendmentHistory) ? updates.amendmentHistory : null;
+  if (!nextList || nextList.length === 0) return;
+
+  const prevList = Array.isArray(existingMeta.amendmentHistory) ? existingMeta.amendmentHistory : [];
+  const prevIds = new Set(prevList.map((a) => a.id));
+  const latest = nextList.find((a) => !prevIds.has(a.id));
+  if (!latest) return;
+
+  await prisma.rental_amendments.create({
+    data: {
+      rental_id: existing.id,
+      amendment_type: 'Extension & Terms Amendment',
+      previous_end_date: existing.end_date || null,
+      new_end_date: updates.endDate ? new Date(updates.endDate) : existing.end_date || null,
+      previous_weekly_rate: existing.weekly_rate !== undefined ? existing.weekly_rate : null,
+      new_weekly_rate: updates.weeklyRent !== undefined && updates.weeklyRent !== ''
+        ? parseFloat(updates.weeklyRent)
+        : existing.weekly_rate,
+      reason: latest.reason || 'Contract terms amended'
+    }
+  }).catch(() => {});
+}
+
+async function getAllRentals() {
+  // Fetch separately and join in-memory to avoid Prisma crashes if a rental references a deleted driver/vehicle
+  const [rentals, drivers, vehicles, signatures, amendments] = await Promise.all([
+    prisma.rentals.findMany({ orderBy: { id: 'asc' } }),
+    prisma.drivers.findMany().catch(() => []),
+    prisma.vehicles.findMany().catch(() => []),
+    prisma.rental_signatures.findMany().catch(() => []),
+    prisma.rental_amendments.findMany({ orderBy: { id: 'desc' } }).catch(() => [])
+  ]);
+
+  const driverMap = new Map(drivers.map((d) => [String(d.id), d]));
+  const vehicleMap = new Map(vehicles.map((v) => [String(v.id), v]));
+
+  const sigMap = new Map();
+  for (const sig of signatures) {
+    const key = String(sig.rental_id);
+    if (!sigMap.has(key)) sigMap.set(key, []);
+    sigMap.get(key).push(sig);
+  }
+
+  const amendMap = new Map();
+  for (const amend of amendments) {
+    const key = String(amend.rental_id);
+    if (!amendMap.has(key)) amendMap.set(key, []);
+    amendMap.get(key).push(amend);
+  }
+
+  return rentals.map((r) => {
+    const v = vehicleMap.get(String(r.vehicle_id)) || null;
+    const d = driverMap.get(String(r.driver_id)) || null;
+    const key = String(r.id);
+    return formatRental({
+      ...r,
+      vehicles: v,
+      drivers: d,
+      rental_signatures: sigMap.get(key) || [],
+      rental_amendments: amendMap.get(key) || []
+    });
+  });
 }
 
 async function findRentalEntity(id) {
@@ -172,15 +360,25 @@ async function findRentalEntity(id) {
 
   if (!rental) return null;
 
-  // Safely attach vehicle and driver without relational join crashes
-  const v = rental.vehicle_id
-    ? await prisma.vehicles.findFirst({ where: { id: rental.vehicle_id } }).catch(() => null)
-    : null;
-  const d = rental.driver_id
-    ? await prisma.drivers.findFirst({ where: { id: rental.driver_id } }).catch(() => null)
-    : null;
+  // Safely attach vehicle, driver, signatures, and amendments without relational join crashes
+  const [v, d, signatures, amendments] = await Promise.all([
+    rental.vehicle_id
+      ? prisma.vehicles.findFirst({ where: { id: rental.vehicle_id } }).catch(() => null)
+      : Promise.resolve(null),
+    rental.driver_id
+      ? prisma.drivers.findFirst({ where: { id: rental.driver_id } }).catch(() => null)
+      : Promise.resolve(null),
+    prisma.rental_signatures.findMany({ where: { rental_id: rental.id } }).catch(() => []),
+    prisma.rental_amendments.findMany({ where: { rental_id: rental.id }, orderBy: { id: 'desc' } }).catch(() => [])
+  ]);
 
-  return { ...rental, vehicles: v, drivers: d };
+  return {
+    ...rental,
+    vehicles: v,
+    drivers: d,
+    rental_signatures: signatures,
+    rental_amendments: amendments
+  };
 }
 
 async function getRentalById(id) {
@@ -268,7 +466,7 @@ async function createRental(data) {
 
   const contractNo = data.id || `PR-CTR-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
 
-  const statusMap = {
+  const RENTAL_STATUS_MAP = {
     'Draft': 'draft',
     'Awaiting Signature': 'awaiting_signature',
     'Active': 'active',
@@ -283,24 +481,16 @@ async function createRental(data) {
     completed: 'completed'
   };
 
-  const statusVal = statusMap[data.status] || statusMap[data.agreementStatus] || 'draft';
+  const statusVal = RENTAL_STATUS_MAP[data.status] || RENTAL_STATUS_MAP[data.agreementStatus] || 'draft';
 
-  const metaData = {
-    rentalType: data.rentalType || 'Commercial Weekly',
-    pickupLocation: data.pickupLocation || 'JFK Airport Fleet Hub',
-    dropoffLocation: data.dropoffLocation || 'Manhattan Financial Center',
-    paymentMethod: data.paymentMethod || 'Corporate ACH',
-    paymentSchedule: data.paymentSchedule || data.paymentDueDay || 'Weekly every Monday',
-    paymentDueDay: data.paymentDueDay || data.paymentSchedule || 'Weekly every Monday',
-    mileageAllowance: Number(data.mileageAllowance) || 0,
-    excessMileageRate: Number(data.excessMileageRate) || 0.25,
-    approvedTerms: data.approvedTerms || [],
-    notes: data.notes || ''
-  };
+  const existingContract = await prisma.rentals.findFirst({ where: { contract_no: contractNo } });
+  const existingMeta = existingContract ? parseTermsMeta(existingContract.terms) : {};
+  const metaData = buildTermsMeta(data, existingMeta);
   const termsJson = JSON.stringify(metaData);
 
-  // Check if contract with this contract_no already exists
-  const existingContract = await prisma.rentals.findFirst({ where: { contract_no: contractNo } });
+  const driverFullName = `${driverEntity.first_name} ${driverEntity.last_name}`.trim();
+  const repFullName = data.agreementData?.representativeName || 'Marcus Brody (Owner)';
+
   if (existingContract) {
     const updated = await prisma.rentals.update({
       where: { id: existingContract.id },
@@ -316,15 +506,24 @@ async function createRental(data) {
           : (data.securityDeposit !== undefined && data.securityDeposit !== '')
           ? parseFloat(data.securityDeposit)
           : existingContract.deposit_amount,
+        ...(data.pickupOdometer !== undefined && data.pickupOdometer !== ''
+          ? { mileage_at_pickup: parseInt(data.pickupOdometer, 10) || 0 }
+          : {}),
+        ...(data.returnOdometer !== undefined && data.returnOdometer !== null && data.returnOdometer !== ''
+          ? { mileage_at_return: parseInt(data.returnOdometer, 10) }
+          : {}),
         terms: termsJson
       }
     });
-    if (statusVal === 'active') {
-      await prisma.vehicles.update({
-        where: { id: vehicleEntity.id },
-        data: { status: 'rented' }
-      }).catch(() => {});
-    }
+
+    await syncSignaturesForRental(updated.id, data, driverFullName, repFullName);
+    await syncVehicleOnRentalChange({
+      oldVehicleId: existingContract.vehicle_id,
+      newVehicleId: vehicleEntity.id,
+      status: statusVal,
+      updates: data
+    });
+
     return getRentalById(Number(updated.id));
   }
 
@@ -344,18 +543,56 @@ async function createRental(data) {
         ? parseFloat(data.securityDeposit)
         : 500.00,
       mileage_at_pickup: data.pickupOdometer ? parseInt(data.pickupOdometer, 10) : 0,
+      mileage_at_return: (data.returnOdometer !== undefined && data.returnOdometer !== null && data.returnOdometer !== '')
+        ? parseInt(data.returnOdometer, 10)
+        : null,
       terms: termsJson
     }
   });
 
-  if (statusVal === 'active') {
+  await syncSignaturesForRental(created.id, data, driverFullName, repFullName);
+  await syncVehicleOnRentalChange({
+    oldVehicleId: vehicleEntity.id,
+    newVehicleId: vehicleEntity.id,
+    status: statusVal,
+    updates: data
+  });
+
+  return getRentalById(Number(created.id));
+}
+
+async function syncVehicleOnRentalChange({ oldVehicleId, newVehicleId, status, updates = {} }) {
+  const targetVehicleId = newVehicleId || oldVehicleId;
+  if (!targetVehicleId) return;
+
+  if (oldVehicleId && newVehicleId && String(newVehicleId) !== String(oldVehicleId)) {
     await prisma.vehicles.update({
-      where: { id: vehicleEntity.id },
-      data: { status: 'rented' }
+      where: { id: oldVehicleId },
+      data: { status: 'available' }
     }).catch(() => {});
   }
 
-  return getRentalById(Number(created.id));
+  const returnOdoNum = updates.returnOdometer !== undefined && updates.returnOdometer !== null && updates.returnOdometer !== ''
+    ? parseInt(updates.returnOdometer, 10)
+    : null;
+
+  if (status === 'completed' || status === 'terminated') {
+    const returnStatus = (updates.hasDamage || updates.vehicleStatusOnReturn === 'Maintenance')
+      ? 'maintenance'
+      : 'available';
+    await prisma.vehicles.update({
+      where: { id: targetVehicleId },
+      data: {
+        status: returnStatus,
+        ...(returnOdoNum !== null && !isNaN(returnOdoNum) ? { mileage: returnOdoNum } : {})
+      }
+    }).catch(() => {});
+  } else if (status === 'active' || status === 'renewed') {
+    await prisma.vehicles.update({
+      where: { id: targetVehicleId },
+      data: { status: 'rented' }
+    }).catch(() => {});
+  }
 }
 
 async function updateRental(id, updates) {
@@ -382,10 +619,12 @@ async function updateRental(id, updates) {
     completed: 'completed'
   };
 
-  if (updates.status || updates.agreementStatus) {
-    const targetStatus = updates.status || updates.agreementStatus;
-    dataToUpdate.status = statusMap[targetStatus] || 'draft';
+  if (updates.status && statusMap[updates.status]) {
+    dataToUpdate.status = statusMap[updates.status];
+  } else if (updates.agreementStatus && statusMap[updates.agreementStatus]) {
+    dataToUpdate.status = statusMap[updates.agreementStatus];
   }
+
   if (updates.startDate) dataToUpdate.start_date = new Date(updates.startDate);
   if (updates.endDate) dataToUpdate.end_date = new Date(updates.endDate);
   if (updates.weeklyRent !== undefined && updates.weeklyRent !== '') {
@@ -398,30 +637,17 @@ async function updateRental(id, updates) {
   } else if (updates.securityDeposit !== undefined && updates.securityDeposit !== '') {
     dataToUpdate.deposit_amount = parseFloat(updates.securityDeposit);
   }
-
-  // Preserve & merge terms JSON
-  let existingMeta = {};
-  if (existing.terms) {
-    try {
-      existingMeta = JSON.parse(existing.terms);
-    } catch (e) {
-      existingMeta = { notes: existing.terms };
-    }
+  if (updates.pickupOdometer !== undefined && updates.pickupOdometer !== null && updates.pickupOdometer !== '') {
+    const pOdo = parseInt(updates.pickupOdometer, 10);
+    if (!isNaN(pOdo)) dataToUpdate.mileage_at_pickup = pOdo;
+  }
+  if (updates.returnOdometer !== undefined && updates.returnOdometer !== null && updates.returnOdometer !== '') {
+    const rOdo = parseInt(updates.returnOdometer, 10);
+    if (!isNaN(rOdo)) dataToUpdate.mileage_at_return = rOdo;
   }
 
-  const mergedMeta = {
-    ...existingMeta,
-    rentalType: updates.rentalType || existingMeta.rentalType || 'Commercial Weekly',
-    pickupLocation: updates.pickupLocation || existingMeta.pickupLocation || 'JFK Airport Fleet Hub',
-    dropoffLocation: updates.dropoffLocation || existingMeta.dropoffLocation || 'Manhattan Financial Center',
-    paymentMethod: updates.paymentMethod || existingMeta.paymentMethod || 'Corporate ACH',
-    paymentSchedule: updates.paymentSchedule || updates.paymentDueDay || existingMeta.paymentSchedule || 'Weekly every Monday',
-    paymentDueDay: updates.paymentDueDay || updates.paymentSchedule || existingMeta.paymentDueDay || 'Every Monday',
-    mileageAllowance: updates.mileageAllowance !== undefined ? Number(updates.mileageAllowance) : (existingMeta.mileageAllowance || 0),
-    excessMileageRate: updates.excessMileageRate !== undefined ? Number(updates.excessMileageRate) : (existingMeta.excessMileageRate || 0.25),
-    approvedTerms: updates.approvedTerms || existingMeta.approvedTerms || [],
-    notes: updates.notes !== undefined ? updates.notes : (existingMeta.notes || '')
-  };
+  const existingMeta = parseTermsMeta(existing.terms);
+  const mergedMeta = buildTermsMeta(updates, existingMeta);
   dataToUpdate.terms = JSON.stringify(mergedMeta);
 
   if (updates.vehicleId) {
@@ -469,34 +695,25 @@ async function updateRental(id, updates) {
     if (dFound) dataToUpdate.driver_id = dFound.id;
   }
 
+  await recordAmendmentIfPresent(existing, updates, existingMeta);
+
   const updated = await prisma.rentals.update({
     where: { id: existing.id },
     data: dataToUpdate
   });
 
-  // Re-sync vehicle statuses if vehicle reassigned or status changed
-  if (dataToUpdate.vehicle_id && String(dataToUpdate.vehicle_id) !== String(existing.vehicle_id)) {
-    // Old vehicle becomes available
-    await prisma.vehicles.update({
-      where: { id: existing.vehicle_id },
-      data: { status: 'available' }
-    }).catch(() => {});
-    // New vehicle becomes rented
-    await prisma.vehicles.update({
-      where: { id: dataToUpdate.vehicle_id },
-      data: { status: 'rented' }
-    }).catch(() => {});
-  } else if (dataToUpdate.status === 'completed' || dataToUpdate.status === 'terminated') {
-    await prisma.vehicles.update({
-      where: { id: existing.vehicle_id },
-      data: { status: 'available' }
-    }).catch(() => {});
-  } else if (dataToUpdate.status === 'active') {
-    await prisma.vehicles.update({
-      where: { id: existing.vehicle_id },
-      data: { status: 'rented' }
-    }).catch(() => {});
-  }
+  const driverName = existing.drivers
+    ? `${existing.drivers.first_name} ${existing.drivers.last_name}`.trim()
+    : (updates.driver || updates.customer || 'Driver');
+  const repName = updates.agreementData?.representativeName || 'Marcus Brody (Owner)';
+  await syncSignaturesForRental(updated.id, updates, driverName, repName);
+
+  await syncVehicleOnRentalChange({
+    oldVehicleId: existing.vehicle_id,
+    newVehicleId: dataToUpdate.vehicle_id || existing.vehicle_id,
+    status: dataToUpdate.status || existing.status,
+    updates
+  });
 
   return getRentalById(Number(updated.id));
 }

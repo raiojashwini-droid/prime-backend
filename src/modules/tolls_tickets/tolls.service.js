@@ -21,16 +21,110 @@ const REVERSE_STATUS_MAP = {
   'Disputed': 'disputed'
 };
 
+const STAGE_TO_ENUM = {
+  intake: 'unassigned',
+  review: 'under_review',
+  matched: 'assigned',
+  billing: 'charged',
+  settled: 'paid',
+  adjudication: 'disputed'
+};
+
+const ID_TO_ENUM = {
+  'TS-1': 'unassigned',
+  'TS-2': 'under_review',
+  'TS-3': 'assigned',
+  'TS-4': 'charged',
+  'TS-5': 'paid',
+  'TS-6': 'disputed'
+};
+
+function parseTicketNotes(raw) {
+  if (!raw) return { notes: '' };
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            notes: parsed.notes || '',
+            displayStatus: parsed.displayStatus || null,
+            mappedDbStatus: parsed.mappedDbStatus || null
+          };
+        }
+      } catch (e) {}
+    }
+    return { notes: raw };
+  }
+  return { notes: '' };
+}
+
+function buildTicketNotes({ notes = '', displayStatus = null, mappedDbStatus = null }) {
+  if (!displayStatus) return notes || '';
+  return JSON.stringify({
+    notes: notes || '',
+    displayStatus,
+    mappedDbStatus
+  });
+}
+
+async function getConfiguredTicketStatuses() {
+  try {
+    const row = await db('settings').where({ setting_key: 'ticket_statuses' }).first();
+    if (row?.setting_value) {
+      const parsed = JSON.parse(row.setting_value);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (e) {}
+  return [];
+}
+
+function resolveDbTicketStatus(inputStatus, configuredStatuses = []) {
+  const raw = String(inputStatus || 'Assigned').trim();
+  const norm = raw.toLowerCase();
+  const underscore = norm.replace(/\s+/g, '_');
+
+  const matchedCfg = (configuredStatuses || []).find(
+    (s) => String(s?.name || '').trim().toLowerCase() === norm || s?.id === raw
+  );
+
+  if (matchedCfg) {
+    const stageKey = String(matchedCfg.stage || '').trim().toLowerCase();
+    const dbStatus =
+      ID_TO_ENUM[matchedCfg.id] ||
+      (STATUS_MAP[underscore] ? underscore : null) ||
+      STAGE_TO_ENUM[stageKey] ||
+      'assigned';
+    return { dbStatus, displayStatus: matchedCfg.name };
+  }
+
+  if (STATUS_MAP[underscore]) {
+    return { dbStatus: underscore, displayStatus: STATUS_MAP[underscore] };
+  }
+
+  return { dbStatus: 'assigned', displayStatus: raw || 'Assigned' };
+}
+
 /**
  * Format DB row into clean frontend schema
  */
-function formatRecord(r) {
+function formatRecord(r, configuredStatuses = []) {
   if (!r) return null;
 
   const fineAmt = Number(r.amount || 0);
   const adminFee = Number(r.admin_fee !== null && r.admin_fee !== undefined ? r.admin_fee : 15);
   const driverCharge = Number(r.driver_charge !== null && r.driver_charge !== undefined ? r.driver_charge : fineAmt + adminFee);
   const balance = r.status === 'paid' ? 0 : Number(r.balance !== null && r.balance !== undefined ? r.balance : driverCharge);
+
+  const meta = parseTicketNotes(r.notes);
+  const enumIdMatch = Object.entries(ID_TO_ENUM).find(([, eVal]) => eVal === r.status)?.[0];
+  const cfgById = enumIdMatch ? configuredStatuses.find((s) => s.id === enumIdMatch) : null;
+  const hasValidCustomDisplay =
+    meta.displayStatus && (!meta.mappedDbStatus || meta.mappedDbStatus === r.status);
+  const displayStatus = hasValidCustomDisplay
+    ? meta.displayStatus
+    : (cfgById?.name || STATUS_MAP[r.status] || r.status || 'Assigned');
 
   const vehicleName = r.vehicle_make && r.vehicle_model
     ? `${r.vehicle_make} ${r.vehicle_model} (${r.vehicle_plate || 'PR-FLEET'})`
@@ -67,13 +161,14 @@ function formatRecord(r) {
     driverCharge,
     balance,
     dueDate: r.due_date ? new Date(r.due_date).toISOString().split('T')[0] : '',
-    status: STATUS_MAP[r.status] || r.status || 'Assigned',
+    status: displayStatus,
+    coreStatus: r.status,
     dbStatus: r.status,
     chargedToDriver: Boolean(r.driver_charged),
     proofFileName: r.proof_file_name || null,
     proofUrl: r.proof_file_url || null,
     proofFileSize: r.proof_file_size || null,
-    notes: r.notes || '',
+    notes: meta.notes || '',
     isToll: Boolean(r.is_toll),
     createdAt: r.created_at,
     updatedAt: r.updated_at
@@ -136,8 +231,11 @@ async function getAllTickets(filters = {}) {
     });
   }
 
-  const rows = await query;
-  return rows.map(formatRecord);
+  const [rows, configuredStatuses] = await Promise.all([
+    query,
+    getConfiguredTicketStatuses()
+  ]);
+  return rows.map((r) => formatRecord(r, configuredStatuses));
 }
 
 /**
@@ -191,7 +289,7 @@ async function getStats() {
 
   // 1. Overdue Citations (due_date < today && status !== 'Paid')
   const overdueList = citations.filter(
-    (t) => t.dueDate && t.dueDate < todayStr && t.status !== 'Paid'
+    (t) => t.dueDate && t.dueDate < todayStr && t.coreStatus !== 'paid' && t.status !== 'Paid'
   );
   const overdueAmount = overdueList.reduce(
     (sum, t) => sum + Number(t.fineAmount || 0),
@@ -201,6 +299,7 @@ async function getStats() {
   // 2. Unresolved Violations (Unassigned, Under Review, Assigned, Disputed)
   const unresolvedList = citations.filter(
     (t) =>
+      ['unassigned', 'under_review', 'assigned', 'disputed'].includes(t.coreStatus) ||
       t.status === 'Unassigned' ||
       t.status === 'Under Review' ||
       t.status === 'Assigned' ||
@@ -213,7 +312,7 @@ async function getStats() {
 
   // 3. Driver Recoveries (Charged or Paid)
   const chargedList = citations.filter(
-    (t) => t.status === 'Charged' || t.chargedToDriver === true || t.status === 'Paid'
+    (t) => t.coreStatus === 'charged' || t.coreStatus === 'paid' || t.status === 'Charged' || t.chargedToDriver === true || t.status === 'Paid'
   );
   const chargedAmount = chargedList.reduce(
     (sum, t) => sum + Number(t.driverCharge || 0),
@@ -336,13 +435,16 @@ async function getTicketById(id) {
     throw err;
   }
 
-  const row = await getBaseQuery().where('tolls_tickets.id', numId).first();
+  const [row, configuredStatuses] = await Promise.all([
+    getBaseQuery().where('tolls_tickets.id', numId).first(),
+    getConfiguredTicketStatuses()
+  ]);
   if (!row) {
     const err = new Error(`Citation record #${id} not found`);
     err.status = 404;
     throw err;
   }
-  return formatRecord(row);
+  return formatRecord(row, configuredStatuses);
 }
 
 /**
@@ -388,8 +490,8 @@ async function createTicket(data) {
   const driverCharge = Number(data.driverCharge || fineAmt + adminFee);
   const balance = Number(data.balance !== undefined ? data.balance : driverCharge);
 
-  const statusInput = (data.status || 'Assigned').toLowerCase().replace(' ', '_');
-  const dbStatus = STATUS_MAP[statusInput] ? statusInput : 'assigned';
+  const configuredStatuses = await getConfiguredTicketStatuses();
+  const { dbStatus, displayStatus } = resolveDbTicketStatus(data.status || 'Assigned', configuredStatuses);
 
   const violationNumber = data.referenceNumber || data.ticketNumber || `VIOL-${Date.now().toString().slice(-6)}`;
 
@@ -414,7 +516,7 @@ async function createTicket(data) {
     proof_file_name: data.proofFileName || (data.paymentProofUpload ? data.paymentProofUpload.name : null),
     proof_file_url: data.proofUrl || null,
     proof_file_size: data.proofFileSize || null,
-    notes: data.notes || '',
+    notes: buildTicketNotes({ notes: data.notes || '', displayStatus, mappedDbStatus: dbStatus }),
     is_toll: Boolean(data.isToll || false)
   };
 
@@ -490,9 +592,16 @@ async function updateTicket(id, updates) {
   if (updates.driverCharge !== undefined) patch.driver_charge = Number(updates.driverCharge);
   if (updates.balance !== undefined) patch.balance = Number(updates.balance);
 
+  const existingMeta = parseTicketNotes(existing.notes);
+  let nextDisplayStatus = existingMeta.displayStatus;
+  let nextMappedDbStatus = existingMeta.mappedDbStatus;
+
   if (updates.status) {
-    const s = String(updates.status).toLowerCase().replace(' ', '_');
-    patch.status = STATUS_MAP[s] ? s : existing.status;
+    const configuredStatuses = await getConfiguredTicketStatuses();
+    const { dbStatus, displayStatus } = resolveDbTicketStatus(updates.status, configuredStatuses);
+    patch.status = dbStatus;
+    nextDisplayStatus = displayStatus;
+    nextMappedDbStatus = dbStatus;
     if (patch.status === 'paid') patch.balance = 0;
   }
 
@@ -503,7 +612,15 @@ async function updateTicket(id, updates) {
   if (updates.proofFileName !== undefined) patch.proof_file_name = updates.proofFileName;
   if (updates.proofUrl !== undefined) patch.proof_file_url = updates.proofUrl;
   if (updates.proofFileSize !== undefined) patch.proof_file_size = updates.proofFileSize;
-  if (updates.notes !== undefined) patch.notes = updates.notes;
+
+  if (updates.notes !== undefined || updates.status) {
+    const nextNotesText = updates.notes !== undefined ? updates.notes : existingMeta.notes;
+    patch.notes = buildTicketNotes({
+      notes: nextNotesText,
+      displayStatus: nextDisplayStatus,
+      mappedDbStatus: nextMappedDbStatus
+    });
+  }
 
   patch.updated_at = db.fn.now();
 
@@ -555,17 +672,22 @@ async function updateWorkflow(id, action, payload = {}) {
     throw err;
   }
 
+  const existingMeta = parseTicketNotes(existing.notes);
   const patch = { updated_at: db.fn.now() };
 
   switch (action) {
     case 'under_review':
       patch.status = 'under_review';
-      patch.notes = `${existing.notes ? existing.notes + ' | ' : ''}Placed under operational review to audit rental contract dates.`;
+      patch.notes = buildTicketNotes({
+        notes: `${existingMeta.notes ? existingMeta.notes + ' | ' : ''}Placed under operational review to audit rental contract dates.`,
+        displayStatus: null
+      });
       break;
 
     case 'assign':
       patch.status = 'assigned';
       if (payload.driverId) patch.driver_id = payload.driverId;
+      if (existingMeta.displayStatus) patch.notes = existingMeta.notes || '';
       break;
 
     case 'charge_driver':
@@ -576,19 +698,23 @@ async function updateWorkflow(id, action, payload = {}) {
       patch.driver_charged = 1;
       patch.driver_charge = total;
       patch.balance = total;
+      if (existingMeta.displayStatus) patch.notes = existingMeta.notes || '';
       break;
 
     case 'mark_paid':
       patch.status = 'paid';
       patch.balance = 0;
+      if (existingMeta.displayStatus) patch.notes = existingMeta.notes || '';
       break;
 
     case 'dispute':
       patch.status = 'disputed';
+      if (existingMeta.displayStatus) patch.notes = existingMeta.notes || '';
       break;
 
     case 'resolve':
       patch.status = 'assigned';
+      if (existingMeta.displayStatus) patch.notes = existingMeta.notes || '';
       break;
 
     default:

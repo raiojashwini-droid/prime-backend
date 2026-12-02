@@ -16,6 +16,7 @@ const inspectionsRoutes = require('./modules/inspections/inspections.routes');
 const paperworkRoutes = require('./modules/employee_paperwork/employee_paperwork.routes');
 const documentsRoutes = require('./modules/documents/documents.routes');
 const settingsRoutes = require('./modules/settings/settings.routes');
+const notificationsRoutes = require('./modules/notifications/notifications.routes');
 const auditRoutes = require('./modules/audit/audit.routes');
 
 router.get('/health', async (req, res, next) => {
@@ -55,6 +56,7 @@ router.use('/paperwork', paperworkRoutes);
 router.use('/employee-paperwork', paperworkRoutes);
 router.use('/documents', documentsRoutes);
 router.use('/settings', settingsRoutes);
+router.use('/notifications', notificationsRoutes);
 router.use('/audit-logs', auditRoutes);
 router.use('/audit', auditRoutes);
 

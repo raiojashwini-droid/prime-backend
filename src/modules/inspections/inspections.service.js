@@ -1,29 +1,111 @@
 const db = require('../../config/db');
 
+function parseChecklist(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return { ...raw };
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    return {};
+  }
+}
+
+function mapInspectionType(typeStr) {
+  const lower = String(typeStr || 'routine').toLowerCase();
+  if (lower.includes('pickup') || lower.includes('check-out')) return 'pickup';
+  if (lower.includes('return') || lower.includes('check-in')) return 'return';
+  return 'routine';
+}
+
+function parseInspectionDateTime(dateStr, timeStr) {
+  if (!dateStr) return null;
+  const cleanDate = String(dateStr).split('T')[0];
+  let hours = 10;
+  let minutes = 0;
+
+  if (timeStr) {
+    const match12 = String(timeStr).trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+    const match24 = String(timeStr).trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (match12) {
+      hours = parseInt(match12[1], 10);
+      minutes = parseInt(match12[2], 10);
+      const meridiem = match12[3].toUpperCase();
+      if (meridiem === 'PM' && hours < 12) hours += 12;
+      if (meridiem === 'AM' && hours === 12) hours = 0;
+    } else if (match24) {
+      hours = parseInt(match24[1], 10);
+      minutes = parseInt(match24[2], 10);
+    }
+  }
+
+  const hh = String(Math.min(23, Math.max(0, hours))).padStart(2, '0');
+  const mm = String(Math.min(59, Math.max(0, minutes))).padStart(2, '0');
+  return `${cleanDate} ${hh}:${mm}:00`;
+}
+
+function mapPhotoTag(label) {
+  const lower = String(label || '').toLowerCase();
+  if (lower.includes('front')) return 'exterior_front';
+  if (lower.includes('rear') || lower.includes('back')) return 'exterior_back';
+  if (lower.includes('driver') || lower.includes('left')) return 'exterior_left';
+  if (lower.includes('passenger') || lower.includes('right')) return 'exterior_right';
+  if (lower.includes('dashboard') || lower.includes('odometer')) return 'dashboard_odometer';
+  if (lower.includes('interior') || lower.includes('cabin')) return 'interior';
+  return 'other';
+}
+
+function buildChecklistData(data = {}, existingChecklist = {}) {
+  return {
+    ...existingChecklist,
+    exteriorCondition: data.exteriorCondition !== undefined ? data.exteriorCondition : (existingChecklist.exteriorCondition || 'Good'),
+    interiorCondition: data.interiorCondition !== undefined ? data.interiorCondition : (existingChecklist.interiorCondition || 'Clean'),
+    tiresCondition: data.tiresCondition !== undefined ? data.tiresCondition : (existingChecklist.tiresCondition || 'Good (8/32")'),
+    windshieldStatus: data.windshieldStatus !== undefined ? data.windshieldStatus : (existingChecklist.windshieldStatus || 'Clear / No Cracks'),
+    spareTirePresent: data.spareTirePresent !== undefined ? Boolean(data.spareTirePresent) : (existingChecklist.spareTirePresent !== undefined ? existingChecklist.spareTirePresent : true),
+    damageClassification: data.damageClassification !== undefined ? data.damageClassification : (existingChecklist.damageClassification || 'No Damage'),
+    existingDamage: data.existingDamage !== undefined ? data.existingDamage : (existingChecklist.existingDamage || 'None'),
+    newDamage: data.newDamage !== undefined ? data.newDamage : (existingChecklist.newDamage || 'None'),
+    inspector: data.inspector !== undefined ? data.inspector : (existingChecklist.inspector || 'Marcus Brody (Fleet Tech)'),
+    driverName: data.driver !== undefined ? data.driver : (existingChecklist.driverName || null),
+    driverId: data.driverId !== undefined ? data.driverId : (existingChecklist.driverId || null),
+    driverSignature: data.driverSignature !== undefined ? data.driverSignature : (existingChecklist.driverSignature || ''),
+    time: data.time !== undefined ? data.time : (existingChecklist.time || null),
+    photos: Array.isArray(data.photos) ? data.photos : (existingChecklist.photos || [])
+  };
+}
+
 /**
  * Format an inspection row for frontend
  */
-function formatInspection(row) {
+function formatInspection(row, dbPhotos = []) {
   if (!row) return null;
 
-  let checklist = {};
-  try {
-    checklist = typeof row.condition_checklist === 'string'
-      ? JSON.parse(row.condition_checklist)
-      : (row.condition_checklist || {});
-  } catch (e) {
-    checklist = {};
-  }
+  const checklist = parseChecklist(row.condition_checklist);
 
   const dateObj = row.inspection_date ? new Date(row.inspection_date) : new Date();
-  const dateStr = dateObj.toISOString().split('T')[0];
-  const timeStr = dateObj.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+  const dateStr = !isNaN(dateObj.getTime()) ? dateObj.toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
+  const fallbackTime = !isNaN(dateObj.getTime())
+    ? dateObj.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
+    : '10:00 AM';
 
   const typeMap = {
     pickup: 'Check-out (Pickup)',
     return: 'Check-in (Return)',
     routine: 'Routine Fleet Audit'
   };
+
+  const joinedDriver = row.driver_first_name
+    ? `${row.driver_first_name} ${row.driver_last_name || ''}`.trim()
+    : null;
+  const resolvedDriverName = checklist.driverName || joinedDriver || 'Unassigned';
+
+  const hydratedPhotos = Array.isArray(checklist.photos) && checklist.photos.length > 0
+    ? checklist.photos
+    : dbPhotos.map((p) => ({
+        id: Number(p.id),
+        label: p.caption || p.tag || 'Inspection Photo',
+        url: p.photo_url
+      }));
 
   return {
     id: `INS-${String(row.id).padStart(3, '0')}`,
@@ -32,19 +114,20 @@ function formatInspection(row) {
     type: typeMap[row.inspection_type] || row.inspection_type || 'Routine Fleet Audit',
     rawType: row.inspection_type,
     contractId: row.contract_no || (row.rental_id ? `RNT-2024-${String(row.rental_id).padStart(3, '0')}` : 'N/A'),
-    rentalId: row.rental_id,
+    rentalId: row.rental_id || null,
     vehicle: row.vehicle_make && row.vehicle_model
       ? `${row.vehicle_make} ${row.vehicle_model}`
       : `Vehicle #${row.vehicle_id}`,
     vehicleId: row.vehicle_id ? `VEH-${String(row.vehicle_id).padStart(3, '0')}` : 'N/A',
     plate: row.vehicle_plate || 'PR-FLEET',
-    driver: row.driver_first_name
-      ? `${row.driver_first_name} ${row.driver_last_name || ''}`.trim()
-      : 'Unassigned',
-    driverId: row.driver_id ? `DRV-${String(row.driver_id).padStart(3, '0')}` : null,
+    driver: resolvedDriverName,
+    driverId: checklist.driverId || (row.driver_id ? `DRV-${String(row.driver_id).padStart(3, '0')}` : null),
+    driverSignature: checklist.driverSignature !== undefined && checklist.driverSignature !== ''
+      ? checklist.driverSignature
+      : (resolvedDriverName !== 'Unassigned' ? resolvedDriverName : ''),
     inspector: (checklist.inspector && checklist.inspector.trim()) || (row.inspector_name && row.inspector_name.trim()) || 'Marcus Brody (Fleet Tech)',
     date: dateStr,
-    time: timeStr,
+    time: checklist.time || fallbackTime,
     odometer: Number(row.odometer || 0),
     fuelLevel: row.fuel_level ? parseInt(String(row.fuel_level).replace(/[^0-9]/g, ''), 10) || 100 : 100,
     status: row.status || 'Passed',
@@ -57,7 +140,7 @@ function formatInspection(row) {
     existingDamage: checklist.existingDamage || 'None',
     newDamage: checklist.newDamage || 'None',
     notes: row.notes || '',
-    photos: checklist.photos || [],
+    photos: hydratedPhotos,
     driverAcknowledged: Boolean(row.driver_acknowledged),
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -175,6 +258,7 @@ async function resolveVehicleId(input) {
   if (!input) return null;
   if (typeof input === 'number') return input;
   const str = String(input).trim();
+
   if (str.toUpperCase().startsWith('VEH-')) {
     const num = parseInt(str.toUpperCase().replace('VEH-', ''), 10);
     if (!isNaN(num)) {
@@ -186,16 +270,72 @@ async function resolveVehicleId(input) {
     const v = await db('vehicles').where({ id: parseInt(str, 10) }).first();
     if (v) return v.id;
   }
-  const byPlate = await db('vehicles').whereRaw('LOWER(plate) = ?', [str.toLowerCase()]).first();
+
+  const plateMatch = str.match(/\(([^)]+)\)/);
+  const plateCandidate = plateMatch ? plateMatch[1].trim() : str;
+  const byPlate = await db('vehicles').whereRaw('LOWER(plate) = ?', [plateCandidate.toLowerCase()]).first();
   if (byPlate) return byPlate.id;
+
+  const cleanName = str.replace(/\s*\([^)]*\)/, '').trim().toLowerCase();
+  if (cleanName) {
+    const byName = await db('vehicles')
+      .whereRaw("LOWER(CONCAT(make, ' ', model)) = ?", [cleanName])
+      .first();
+    if (byName) return byName.id;
+
+    const byNameLike = await db('vehicles')
+      .whereRaw("LOWER(CONCAT(make, ' ', model)) LIKE ?", [`%${cleanName}%`])
+      .first();
+    if (byNameLike) return byNameLike.id;
+  }
   return null;
+}
+
+/**
+ * Resolve rental ID from contractId / rentalId or vehicle fallback (for creates only)
+ */
+async function resolveRentalId(data, vId, fallbackActiveForVehicle = false) {
+  if (data.contractId === 'N/A' || data.contractId === '') return null;
+  if (data.rentalId) return data.rentalId;
+  if (data.contractId && data.contractId !== 'N/A') {
+    const r = await db('rentals').where({ contract_no: data.contractId }).first();
+    if (r) return r.id;
+  }
+  if (fallbackActiveForVehicle && vId && data.contractId === undefined) {
+    const r = await db('rentals').where({ vehicle_id: vId, status: 'active' }).first();
+    if (r) return r.id;
+  }
+  return null;
+}
+
+/**
+ * Sync short photo URLs to inspection_photos table (long data URLs remain in condition_checklist.photos)
+ */
+async function syncInspectionPhotos(inspectionId, photos) {
+  if (!inspectionId || !Array.isArray(photos)) return;
+  await db('inspection_photos').where({ inspection_id: inspectionId }).del().catch(() => {});
+
+  const rows = photos
+    .filter((p) => p && typeof p.url === 'string' && p.url.trim() && p.url.length <= 500)
+    .map((p) => ({
+      inspection_id: inspectionId,
+      photo_url: p.url.trim(),
+      caption: String(p.label || 'Inspection Photo').slice(0, 255),
+      tag: mapPhotoTag(p.label),
+      created_at: db.fn.now(),
+      updated_at: db.fn.now()
+    }));
+
+  if (rows.length > 0) {
+    await db('inspection_photos').insert(rows).catch(() => {});
+  }
 }
 
 /**
  * Resolve driver ID from various input formats
  */
 async function resolveDriverId(input) {
-  if (!input) return null;
+  if (!input || input === 'Unassigned') return null;
   if (typeof input === 'number') return input;
   const str = String(input).trim();
   if (str.toUpperCase().startsWith('DRV-')) {
@@ -213,6 +353,11 @@ async function resolveDriverId(input) {
     const d = await db('drivers').where({ id: parseInt(str, 10) }).first();
     if (d) return d.id;
   }
+  const byFullName = await db('drivers')
+    .whereRaw("LOWER(CONCAT(first_name, ' ', COALESCE(last_name, ''))) = ?", [str.toLowerCase()])
+    .first();
+  if (byFullName) return byFullName.id;
+
   const firstName = str.split(' ')[0];
   const byName = await db('drivers').whereRaw('LOWER(first_name) = ?', [firstName.toLowerCase()]).first();
   if (byName) return byName.id;
@@ -223,7 +368,7 @@ async function resolveDriverId(input) {
  * Get all inspections with filters
  */
 async function getAllInspections(filters = {}) {
-  let query = getInspectionsBaseQuery().orderBy('inspections.inspection_date', 'desc');
+  let query = getInspectionsBaseQuery().orderBy('inspections.inspection_date', 'desc').orderBy('inspections.id', 'desc');
 
   if (filters.vehicleId) {
     const vId = await resolveVehicleId(filters.vehicleId);
@@ -234,8 +379,19 @@ async function getAllInspections(filters = {}) {
     query = query.where('inspections.status', filters.status);
   }
 
-  const rows = await query;
-  return rows.map(formatInspection);
+  const [rows, allPhotos] = await Promise.all([
+    query,
+    db('inspection_photos').select('*').catch(() => [])
+  ]);
+
+  const photoMap = new Map();
+  for (const p of allPhotos) {
+    const k = String(p.inspection_id);
+    if (!photoMap.has(k)) photoMap.set(k, []);
+    photoMap.get(k).push(p);
+  }
+
+  return rows.map((row) => formatInspection(row, photoMap.get(String(row.id)) || []));
 }
 
 /**
@@ -252,52 +408,37 @@ async function getInspectionById(id) {
     throw err;
   }
 
-  const row = await getInspectionsBaseQuery().where('inspections.id', numId).first();
+  const [row, photos] = await Promise.all([
+    getInspectionsBaseQuery().where('inspections.id', numId).first(),
+    db('inspection_photos').where({ inspection_id: numId }).select('*').catch(() => [])
+  ]);
   if (!row) {
     const err = new Error(`Inspection #${id} not found`);
     err.status = 404;
     throw err;
   }
-  return formatInspection(row);
+  return formatInspection(row, photos);
 }
 
 /**
  * Create a new inspection
  */
 async function createInspection(data, inspectorId = 1) {
-  let vId = await resolveVehicleId(data.vehicleId || data.vehicle || data.plate);
+  let vId = await resolveVehicleId(data.vehicleId || data.plate || data.vehicle);
   if (!vId) {
     const firstVehicle = await db('vehicles').select('id').first();
     vId = firstVehicle ? firstVehicle.id : null;
   }
 
-  let rentalId = data.rentalId || null;
-  if (!rentalId && data.contractId && data.contractId !== 'N/A') {
-    const r = await db('rentals').where({ contract_no: data.contractId }).first();
-    if (r) rentalId = r.id;
-  }
-  if (!rentalId && vId) {
-    const r = await db('rentals').where({ vehicle_id: vId, status: 'active' }).first();
-    if (r) rentalId = r.id;
-  }
+  const rentalId = await resolveRentalId(data, vId, true);
+  const resolvedDId = await resolveDriverId(data.driverId || data.driver);
+  const typeInput = mapInspectionType(data.type);
+  const inspectionDateTime = parseInspectionDateTime(data.date, data.time);
 
-  let typeInput = (data.type || 'routine').toLowerCase();
-  if (typeInput.includes('pickup') || typeInput.includes('check-out')) typeInput = 'pickup';
-  else if (typeInput.includes('return') || typeInput.includes('check-in')) typeInput = 'return';
-  else typeInput = 'routine';
-
-  const checklistData = {
-    exteriorCondition: data.exteriorCondition || 'Good',
-    interiorCondition: data.interiorCondition || 'Clean',
-    tiresCondition: data.tiresCondition || 'Good (8/32")',
-    windshieldStatus: data.windshieldStatus || 'Clear / No Cracks',
-    spareTirePresent: data.spareTirePresent !== undefined ? Boolean(data.spareTirePresent) : true,
-    damageClassification: data.damageClassification || 'No Damage',
-    existingDamage: data.existingDamage || 'None',
-    newDamage: data.newDamage || 'None',
-    inspector: data.inspector || 'Marcus Brody (Fleet Tech)',
-    photos: data.photos || []
-  };
+  const checklistData = buildChecklistData({
+    ...data,
+    driverId: resolvedDId ? `DRV-${String(resolvedDId).padStart(3, '0')}` : (data.driverId || null)
+  });
 
   const [newId] = await db('inspections').insert({
     inspection_no: data.inspectionNumber || `INSP-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -305,9 +446,9 @@ async function createInspection(data, inspectorId = 1) {
     rental_id: rentalId,
     inspector_id: inspectorId,
     inspection_type: typeInput,
-    inspection_date: data.date ? `${data.date} 10:00:00` : db.fn.now(),
+    inspection_date: inspectionDateTime || db.fn.now(),
     odometer: Number(data.odometer || 0),
-    fuel_level: data.fuelLevel ? `${data.fuelLevel}%` : '100%',
+    fuel_level: data.fuelLevel !== undefined ? `${data.fuelLevel}%` : '100%',
     status: data.status || 'Passed',
     condition_checklist: JSON.stringify(checklistData),
     notes: data.notes || '',
@@ -316,7 +457,9 @@ async function createInspection(data, inspectorId = 1) {
     updated_at: db.fn.now()
   });
 
-  if (vId && data.odometer) {
+  await syncInspectionPhotos(newId, checklistData.photos);
+
+  if (vId && data.odometer !== undefined && Number(data.odometer) > 0) {
     await db('vehicles').where({ id: vId }).update({ mileage: Number(data.odometer) }).catch(() => {});
   }
 
@@ -345,35 +488,61 @@ async function updateInspection(id, updates) {
   }
 
   const patch = { updated_at: db.fn.now() };
+
+  let targetVehicleId = existing.vehicle_id;
+  if (updates.vehicleId || updates.plate || updates.vehicle) {
+    const vId = await resolveVehicleId(updates.vehicleId || updates.plate || updates.vehicle);
+    if (vId) {
+      patch.vehicle_id = vId;
+      targetVehicleId = vId;
+    }
+  }
+
+  if (updates.contractId !== undefined || updates.rentalId !== undefined) {
+    patch.rental_id = await resolveRentalId(updates, targetVehicleId, false);
+  }
+
+  if (updates.type) {
+    patch.inspection_type = mapInspectionType(updates.type);
+  }
+  if (updates.inspectionNumber) {
+    patch.inspection_no = updates.inspectionNumber;
+  }
+  if (updates.date) {
+    const dt = parseInspectionDateTime(updates.date, updates.time);
+    if (dt) patch.inspection_date = dt;
+  }
+
   if (updates.status) patch.status = updates.status;
   if (updates.notes !== undefined) patch.notes = updates.notes;
   if (updates.odometer !== undefined) patch.odometer = Number(updates.odometer);
   if (updates.fuelLevel !== undefined) patch.fuel_level = `${updates.fuelLevel}%`;
   if (updates.driverAcknowledged !== undefined) patch.driver_acknowledged = updates.driverAcknowledged ? 1 : 0;
 
-  if (updates.exteriorCondition || updates.interiorCondition || updates.damageClassification || updates.newDamage || updates.photos || updates.inspector) {
-    let existingChecklist = {};
-    try {
-      existingChecklist = JSON.parse(existing.condition_checklist || '{}');
-    } catch (e) {}
+  const existingChecklist = parseChecklist(existing.condition_checklist);
+  const resolvedDId = updates.driver !== undefined || updates.driverId !== undefined
+    ? await resolveDriverId(updates.driverId || updates.driver)
+    : null;
 
-    const updatedChecklist = {
-      ...existingChecklist,
-      ...(updates.exteriorCondition ? { exteriorCondition: updates.exteriorCondition } : {}),
-      ...(updates.interiorCondition ? { interiorCondition: updates.interiorCondition } : {}),
-      ...(updates.tiresCondition ? { tiresCondition: updates.tiresCondition } : {}),
-      ...(updates.windshieldStatus ? { windshieldStatus: updates.windshieldStatus } : {}),
-      ...(updates.spareTirePresent !== undefined ? { spareTirePresent: updates.spareTirePresent } : {}),
-      ...(updates.damageClassification ? { damageClassification: updates.damageClassification } : {}),
-      ...(updates.existingDamage ? { existingDamage: updates.existingDamage } : {}),
-      ...(updates.newDamage ? { newDamage: updates.newDamage } : {}),
-      ...(updates.inspector ? { inspector: updates.inspector } : {}),
-      ...(updates.photos ? { photos: updates.photos } : {})
-    };
-    patch.condition_checklist = JSON.stringify(updatedChecklist);
-  }
+  const updatedChecklist = buildChecklistData(
+    {
+      ...updates,
+      ...(resolvedDId ? { driverId: `DRV-${String(resolvedDId).padStart(3, '0')}` } : {})
+    },
+    existingChecklist
+  );
+  patch.condition_checklist = JSON.stringify(updatedChecklist);
 
   await db('inspections').where({ id: numId }).update(patch);
+
+  if (Array.isArray(updates.photos)) {
+    await syncInspectionPhotos(numId, updatedChecklist.photos);
+  }
+
+  if (targetVehicleId && updates.odometer !== undefined && Number(updates.odometer) > 0) {
+    await db('vehicles').where({ id: targetVehicleId }).update({ mileage: Number(updates.odometer) }).catch(() => {});
+  }
+
   return getInspectionById(numId);
 }
 
@@ -578,7 +747,10 @@ async function deleteAccident(id) {
 async function getInspectionStats() {
   const totalInspections = await db('inspections').count('id as cnt').first();
   const passed = await db('inspections').where({ status: 'Passed' }).count('id as cnt').first();
-  const flagged = await db('inspections').where({ status: 'Flagged' }).count('id as cnt').first();
+  const flagged = await db('inspections')
+    .whereIn('status', ['Damage Detected', 'Under Review', 'Flagged'])
+    .count('id as cnt')
+    .first();
   const accidents = await db('accidents').count('id as cnt').first();
   const unresolvedAccidents = await db('accidents').whereNot({ status: 'resolved' }).count('id as cnt').first();
 
