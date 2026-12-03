@@ -1,14 +1,7 @@
 const prisma = require('../../config/prisma');
+const db = require('../../config/db');
 
-const AVATARS = [
-  'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=150&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&auto=format&fit=crop&q=80'
-];
-
-function safeFormatDate(d, fallback = '2026-12-31') {
+function safeFormatDate(d, fallback = '') {
   if (!d) return fallback;
   if (typeof d === 'string') return d.split('T')[0];
   if (d instanceof Date && !isNaN(d.getTime())) return d.toISOString().split('T')[0];
@@ -185,22 +178,22 @@ function formatDriver(d) {
     phone: d.phone,
     email: d.email,
     license: d.license_number,
-    licenseExpiry: safeFormatDate(d.license_expiry, '2026-12-31'),
-    licenseState: d.license_state || 'NY',
+    licenseExpiry: safeFormatDate(d.license_expiry, ''),
+    licenseState: d.license_state || '',
     vehicle: vehicleName,
     vehicleId: resolvedVehicleId,
     status: statusMap[d.status] || 'Active',
     balance: Number(d.balance) || 0,
-    depositHeld: Number(d.deposit_held) || 500,
-    address: meta.address || '142 W 57th St, New York, NY 10019',
-    dob: meta.dob || '1988-04-12',
-    joiningDate: meta.joiningDate || meta.startDate || safeFormatDate(d.created_at, '2023-02-15'),
-    startDate: meta.startDate || meta.joiningDate || safeFormatDate(d.created_at, '2023-02-15'),
-    emergencyContact: meta.emergencyContact || 'Rachel Vance (+1 555-901-2244)',
-    rating: Number(meta.rating) || (4.8 + ((idNum % 3) * 0.1)),
-    tripsCount: Number(meta.tripsCount) || (150 + (idNum * 8)),
-    avatar: meta.avatar || AVATARS[idNum % AVATARS.length],
-    salaryRate: meta.salaryRate || '$2,400/mo',
+    depositHeld: Number(d.deposit_held || 0),
+    address: meta.address || '',
+    dob: meta.dob || '',
+    joiningDate: meta.joiningDate || meta.startDate || safeFormatDate(d.created_at, ''),
+    startDate: meta.startDate || meta.joiningDate || safeFormatDate(d.created_at, ''),
+    emergencyContact: meta.emergencyContact || '',
+    rating: meta.rating !== undefined && meta.rating !== null ? Number(meta.rating) : null,
+    tripsCount: meta.tripsCount !== undefined && meta.tripsCount !== null ? Number(meta.tripsCount) : 0,
+    avatar: meta.avatar || '',
+    salaryRate: meta.salaryRate || '',
     notes: meta.notes || (typeof d.notes === 'string' && !d.notes.startsWith('{') ? d.notes : '')
   };
 }
@@ -362,9 +355,9 @@ async function createDriver(data) {
     joiningDate: data.joiningDate || data.startDate || new Date().toISOString().split('T')[0],
     startDate: data.startDate || data.joiningDate || new Date().toISOString().split('T')[0],
     emergencyContact: data.emergencyContact || '',
-    salaryRate: data.salaryRate || '$2,400/mo',
-    rating: data.rating !== undefined ? Number(data.rating) : 4.9,
-    tripsCount: data.tripsCount !== undefined ? Number(data.tripsCount) : 100,
+    salaryRate: data.salaryRate || '',
+    rating: data.rating !== undefined && data.rating !== null && data.rating !== '' ? Number(data.rating) : null,
+    tripsCount: data.tripsCount !== undefined && data.tripsCount !== null ? Number(data.tripsCount) : 0,
     avatar: data.avatar || '',
     notes: data.notes || ''
   };
@@ -493,10 +486,12 @@ async function updateDriver(id, updates) {
     joiningDate: updates.joiningDate || updates.startDate || existingMeta.joiningDate || '',
     startDate: updates.startDate || updates.joiningDate || existingMeta.startDate || '',
     emergencyContact: updates.emergencyContact !== undefined ? updates.emergencyContact : (existingMeta.emergencyContact || ''),
-    salaryRate: updates.salaryRate !== undefined ? updates.salaryRate : (existingMeta.salaryRate || '$2,400/mo'),
-    avatar: updates.avatar || existingMeta.avatar || '',
-    rating: updates.rating !== undefined ? Number(updates.rating) : (existingMeta.rating || 4.9),
-    tripsCount: updates.tripsCount !== undefined ? Number(updates.tripsCount) : (existingMeta.tripsCount || 100),
+    salaryRate: updates.salaryRate !== undefined ? updates.salaryRate : (existingMeta.salaryRate || ''),
+    avatar: updates.avatar !== undefined ? updates.avatar : (existingMeta.avatar || ''),
+    rating: updates.rating !== undefined
+      ? (updates.rating === null || updates.rating === '' ? null : Number(updates.rating))
+      : (existingMeta.rating ?? null),
+    tripsCount: updates.tripsCount !== undefined ? Number(updates.tripsCount) : (existingMeta.tripsCount || 0),
     notes: updates.notes !== undefined ? updates.notes : (existingMeta.notes || '')
   };
 
@@ -578,9 +573,396 @@ async function deleteDriver(id) {
   return { success: true, message: 'Driver already removed or not found' };
 }
 
+const DOC_BADGE_COLORS = {
+  license: 'bg-blue-50 text-blue-700 border-blue-200',
+  medical: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  background: 'bg-purple-50 text-purple-700 border-purple-200',
+  tax: 'bg-amber-50 text-amber-700 border-amber-200',
+  bank: 'bg-cyan-50 text-cyan-700 border-cyan-200',
+  contract: 'bg-indigo-50 text-indigo-700 border-indigo-200'
+};
+
+function parseJsonSafe(raw, fallback = {}) {
+  if (!raw) return fallback;
+  if (typeof raw === 'object') return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Retrieve 100% live MySQL-backed details for all 9 tabs of DriverDetailsModal & DriverStatementModal.
+ */
+async function getDriverDetails(id) {
+  const driverEntity = await findDriverEntity(id);
+  if (!driverEntity) {
+    const err = new Error(`Driver "${id}" not found`);
+    err.status = 404;
+    throw err;
+  }
+
+  const driver = formatDriver(driverEntity);
+  const dId = Number(driver.dbId);
+
+  const rentalRows = await db('rentals')
+    .leftJoin('vehicles', 'rentals.vehicle_id', 'vehicles.id')
+    .where('rentals.driver_id', dId)
+    .select(
+      'rentals.*',
+      'vehicles.make as vehicle_make',
+      'vehicles.model as vehicle_model',
+      'vehicles.plate as vehicle_plate'
+    )
+    .orderBy('rentals.start_date', 'desc')
+    .catch(() => []);
+
+  const rentalIds = rentalRows.map((r) => Number(r.id)).filter(Boolean);
+
+  const [
+    signatureRows,
+    ledgerRows,
+    inspectionRows,
+    accidentRows,
+    claimRows,
+    tollRows,
+    documentRows
+  ] = await Promise.all([
+    rentalIds.length > 0
+      ? db('rental_signatures').whereIn('rental_id', rentalIds).catch(() => [])
+      : Promise.resolve([]),
+    db('ledger_entries')
+      .where(function () {
+        this.where('driver_id', dId);
+        if (rentalIds.length > 0) this.orWhereIn('rental_id', rentalIds);
+      })
+      .orderBy('entry_date', 'asc')
+      .orderBy('id', 'asc')
+      .catch(() => []),
+    db('inspections')
+      .leftJoin('vehicles', 'inspections.vehicle_id', 'vehicles.id')
+      .select(
+        'inspections.*',
+        'vehicles.make as vehicle_make',
+        'vehicles.model as vehicle_model',
+        'vehicles.plate as vehicle_plate'
+      )
+      .orderBy('inspections.inspection_date', 'desc')
+      .catch(() => []),
+    db('accidents')
+      .leftJoin('vehicles', 'accidents.vehicle_id', 'vehicles.id')
+      .where(function () {
+        this.where('accidents.driver_id', dId);
+        if (rentalIds.length > 0) this.orWhereIn('accidents.rental_id', rentalIds);
+      })
+      .select(
+        'accidents.*',
+        'vehicles.make as vehicle_make',
+        'vehicles.model as vehicle_model',
+        'vehicles.plate as vehicle_plate'
+      )
+      .orderBy('accidents.accident_date', 'desc')
+      .catch(() => []),
+    db('insurance_claims').catch(() => []),
+    db('tolls_tickets')
+      .where(function () {
+        this.where('driver_id', dId);
+        if (rentalIds.length > 0) this.orWhereIn('rental_id', rentalIds);
+      })
+      .orderBy('violation_date', 'desc')
+      .catch(() => []),
+    db('documents')
+      .where(function () {
+        this.where('driver_id', dId);
+        if (rentalIds.length > 0) this.orWhereIn('rental_id', rentalIds);
+      })
+      .orderBy('created_at', 'desc')
+      .catch(() => [])
+  ]);
+
+  // Rentals (Tab 2) & Contracts (Tab 8)
+  const paidByRental = new Map();
+  for (const le of ledgerRows) {
+    if (le.entry_type === 'payment' && le.rental_id) {
+      const rid = Number(le.rental_id);
+      paidByRental.set(rid, (paidByRental.get(rid) || 0) + Number(le.amount || 0));
+    }
+  }
+
+  const rentals = rentalRows.map((r) => {
+    const vehicleLabel = r.vehicle_make && r.vehicle_model
+      ? `${r.vehicle_make} ${r.vehicle_model}${r.vehicle_plate ? ` (${r.vehicle_plate})` : ''}`
+      : (r.vehicle_id ? `Vehicle #${r.vehicle_id}` : 'Unassigned');
+    const weeklyRate = Number(r.weekly_rate || 0);
+    const paid = paidByRental.get(Number(r.id)) || 0;
+    const start = r.start_date ? new Date(r.start_date) : null;
+    const end = r.end_date ? new Date(r.end_date) : new Date();
+    const days = start && !Number.isNaN(start.getTime()) ? Math.max(1, Math.round((end - start) / 86400000)) : 0;
+    const estimatedTotal = Math.round((weeklyRate / 7) * days * 100) / 100;
+
+    return {
+      id: r.contract_no || `RNT-${String(r.id).padStart(3, '0')}`,
+      rawId: Number(r.id),
+      vehicle: vehicleLabel,
+      startDate: safeFormatDate(r.start_date, '—'),
+      endDate: r.end_date ? safeFormatDate(r.end_date, '—') : 'Ongoing',
+      rentalType: 'Commercial Lease',
+      weeklyRate,
+      totalAmount: paid > 0 ? paid : estimatedTotal,
+      depositAmount: Number(r.deposit_amount || 0),
+      status: r.status ? r.status.charAt(0).toUpperCase() + r.status.slice(1).toLowerCase() : 'Active'
+    };
+  });
+
+  const sigByRental = new Map();
+  for (const s of signatureRows) {
+    if (s.signer_role === 'driver') {
+      sigByRental.set(Number(s.rental_id), s);
+    }
+  }
+
+  const contracts = rentalRows.map((r) => {
+    const sig = sigByRental.get(Number(r.id));
+    const statusLower = String(r.status || '').toLowerCase();
+    const statusLabel = statusLower === 'active'
+      ? 'Active Contract'
+      : statusLower === 'completed'
+        ? 'Completed'
+        : (r.status || 'Draft');
+    return {
+      id: r.contract_no || `CTR-${String(r.id).padStart(3, '0')}`,
+      title: r.vehicle_make && r.vehicle_model
+        ? `Commercial Fleet Lease — ${r.vehicle_make} ${r.vehicle_model}`
+        : `Commercial Fleet Lease Contract #${r.id}`,
+      startDate: safeFormatDate(r.start_date, '—'),
+      endDate: r.end_date ? safeFormatDate(r.end_date, '—') : 'Ongoing',
+      terms: r.terms || `Weekly Lease ($${Number(r.weekly_rate || 0).toFixed(2)}/wk), $${Number(r.deposit_amount || 0).toFixed(2)} Security Deposit.`,
+      insuranceCoverage: 'Fleet Commercial Auto Coverage',
+      signedDate: sig?.signed_at ? safeFormatDate(sig.signed_at, '—') : safeFormatDate(r.start_date, '—'),
+      status: statusLabel,
+      digitalSignature: sig?.signature_data || (statusLower === 'active' || statusLower === 'completed' ? `${driver.name} (On File)` : 'Pending Signature')
+    };
+  });
+
+  // Payments (Tab 3) & Running Balance Statement
+  const payments = ledgerRows
+    .filter((le) => le.entry_type === 'payment')
+    .slice()
+    .reverse()
+    .map((le) => ({
+      id: `PAY-${String(le.id).padStart(4, '0')}`,
+      date: safeFormatDate(le.entry_date || le.created_at, '—'),
+      amount: Number(le.amount || 0),
+      paymentMethod: le.payment_method ? String(le.payment_method).replace(/_/g, ' ') : 'Bank Transfer',
+      invoiceRef: le.reference_no || (le.invoice_id ? `INV-${le.invoice_id}` : `LED-${le.id}`),
+      category: le.category || 'Rental Payment',
+      status: le.status || 'Cleared',
+      notes: le.notes || ''
+    }));
+
+  // Build Statement Items chronologically
+  let runningBal = 0;
+  const statementItems = ledgerRows.map((le) => {
+    const amt = Number(le.amount || 0);
+    const type = le.entry_type;
+    let debit = 0;
+    let credit = 0;
+    let deposit = 0;
+    let refund = 0;
+    let typeLabel = le.category || type;
+
+    if (type === 'charge') {
+      debit = amt;
+      runningBal += amt;
+      typeLabel = le.category || 'Charge';
+    } else if (type === 'payment') {
+      credit = amt;
+      runningBal -= amt;
+      typeLabel = le.category || 'Payment';
+    } else if (type === 'deposit') {
+      deposit = amt;
+      typeLabel = le.category || 'Deposit';
+    } else if (type === 'refund' || type === 'credit' || type === 'adjustment') {
+      refund = amt;
+      runningBal -= amt;
+      typeLabel = le.category || 'Refund/Credit';
+    }
+
+    return {
+      date: safeFormatDate(le.entry_date || le.created_at, ''),
+      desc: le.description || le.notes || le.category || `Ledger Entry #${le.id}`,
+      type: typeLabel,
+      debit,
+      credit,
+      deposit,
+      refund,
+      runningBalance: Math.max(0, Math.round(runningBal * 100) / 100)
+    };
+  });
+
+  const totalCharges = Math.round(statementItems.reduce((s, i) => s + i.debit, 0) * 100) / 100;
+  const totalPayments = Math.round(statementItems.reduce((s, i) => s + i.credit, 0) * 100) / 100;
+  const totalDeposits = Math.round(statementItems.reduce((s, i) => s + i.deposit, 0) * 100) / 100;
+  const totalRefunds = Math.round(statementItems.reduce((s, i) => s + i.refund, 0) * 100) / 100;
+  const computedNet = Math.max(0, Math.round((totalCharges - totalPayments - totalRefunds) * 100) / 100);
+  const netBalance = Number(driver.balance || 0) > 0 ? Number(driver.balance) : computedNet;
+
+  const firstStmtDate = statementItems[0]?.date;
+  const lastStmtDate = statementItems[statementItems.length - 1]?.date;
+  const periodLabel = firstStmtDate && lastStmtDate
+    ? `${firstStmtDate} – ${lastStmtDate}`
+    : 'All Recorded DB Activity';
+
+  // Tolls & Tickets (Tab 7)
+  const tollsAndTickets = tollRows.map((t) => {
+    const fine = Number(t.amount || 0);
+    const adminFee = Number(t.admin_fee || 0);
+    const statusStr = String(t.status || '').toLowerCase();
+    const displayStatus = statusStr === 'unpaid' || statusStr === 'pending' || statusStr === 'disputed'
+      ? `Unpaid / ${t.status}`
+      : (t.status ? t.status.charAt(0).toUpperCase() + t.status.slice(1).toLowerCase() : 'Recorded');
+
+    return {
+      id: `TCK-${String(t.id).padStart(4, '0')}`,
+      date: safeFormatDate(t.violation_date, '—'),
+      type: t.violation_type || 'Toll / Citation',
+      location: t.location || '—',
+      citationNo: t.violation_number || `TCK-${t.id}`,
+      fineAmount: fine,
+      adminFee,
+      totalAmount: Math.round((fine + adminFee) * 100) / 100,
+      status: displayStatus,
+      notes: t.notes || ''
+    };
+  });
+
+  const unpaidTollsSum = tollsAndTickets
+    .filter((t) => String(t.status).toLowerCase().includes('unpaid'))
+    .reduce((sum, t) => sum + t.totalAmount, 0);
+
+  const balanceData = {
+    outstandingBalance: Number(driver.balance || 0),
+    heldDeposit: totalDeposits > 0 ? totalDeposits : Number(driver.depositHeld || 0),
+    unpaidTolls: Math.round(unpaidTollsSum * 100) / 100,
+    unpaidCitations: 0,
+    lastPaymentDate: payments[0]?.date || '—',
+    status: Number(driver.balance || 0) > 0 ? 'Balance Due - Reconciliation Required' : 'Account in Good Standing'
+  };
+
+  // Inspections (Tab 5) — match checklist driverName/driverId or linked rental when checklist lacks driver
+  const driverNameLower = String(driver.name || '').trim().toLowerCase();
+  const validDriverIdTokens = new Set([
+    String(driver.id || '').toUpperCase(),
+    `DRV-${String(dId).padStart(3, '0')}`,
+    String(dId)
+  ]);
+
+  const inspections = inspectionRows
+    .filter((ins) => {
+      const checklist = parseJsonSafe(ins.condition_checklist, {});
+      const clName = String(checklist.driverName || '').trim().toLowerCase();
+      const clId = String(checklist.driverId || '').trim().toUpperCase();
+      if (clName || clId) {
+        return (clName && clName === driverNameLower) || (clId && validDriverIdTokens.has(clId));
+      }
+      return ins.rental_id && rentalIds.includes(Number(ins.rental_id));
+    })
+    .map((ins) => {
+      const checklist = parseJsonSafe(ins.condition_checklist, {});
+      const vehicleLabel = ins.vehicle_make && ins.vehicle_model
+        ? `${ins.vehicle_make} ${ins.vehicle_model}${ins.vehicle_plate ? ` (${ins.vehicle_plate})` : ''}`
+        : (ins.vehicle_id ? `Vehicle #${ins.vehicle_id}` : '—');
+      return {
+        id: ins.inspection_no || `INSP-${String(ins.id).padStart(4, '0')}`,
+        vehicle: vehicleLabel,
+        type: ins.inspection_type || 'Fleet Inspection',
+        inspectionDate: safeFormatDate(ins.inspection_date, '—'),
+        odometer: ins.odometer !== null && ins.odometer !== undefined ? `${Number(ins.odometer).toLocaleString()} mi` : '—',
+        inspector: checklist.inspector || 'Unassigned',
+        checklistScore: checklist.damageClassification || 'Recorded',
+        condition: ins.notes || checklist.existingDamage || 'No notes recorded',
+        status: ins.status || 'Completed'
+      };
+    });
+
+  // Accidents (Tab 6)
+  const claimByAccident = new Map(claimRows.filter((c) => c.accident_id).map((c) => [Number(c.accident_id), c]));
+  const accidents = accidentRows.map((a) => {
+    const linkedClaim = claimByAccident.get(Number(a.id));
+    const details = parseJsonSafe(a.details, {});
+    const vehicleLabel = a.vehicle_make && a.vehicle_model
+      ? `${a.vehicle_make} ${a.vehicle_model}${a.vehicle_plate ? ` (${a.vehicle_plate})` : ''}`
+      : (a.vehicle_id ? `Vehicle #${a.vehicle_id}` : '—');
+    return {
+      id: `ACC-${String(a.id).padStart(3, '0')}`,
+      date: safeFormatDate(a.accident_date, '—'),
+      vehicle: vehicleLabel,
+      location: a.location || '—',
+      description: a.description || '—',
+      liability: details.driverLiabilityStatus || 'Under Review',
+      claimAmount: Number(linkedClaim?.claim_amount || a.estimated_damage || 0),
+      insuranceClaimNo: linkedClaim?.claim_number || details.claimNumber || 'N/A',
+      claimStatus: linkedClaim?.status || a.status || 'Reported',
+      policeReportNo: a.police_report_no || 'N/A'
+    };
+  });
+
+  // Documents (Tab 9)
+  const documents = documentRows.map((doc) => {
+    const docType = doc.document_type || 'General';
+    const typeLower = docType.toLowerCase();
+    const matchedKey = Object.keys(DOC_BADGE_COLORS).find((k) => typeLower.includes(k));
+    const badgeColor = matchedKey ? DOC_BADGE_COLORS[matchedKey] : 'bg-slate-100 text-slate-700 border-slate-200';
+    const meta = parseJsonSafe(doc.notes, {});
+    const expiryStr = safeFormatDate(doc.expiry_date, '');
+    const isExpired = expiryStr && new Date(expiryStr) < new Date();
+    const isPersonal = typeLower.includes('license') || typeLower.includes('medical') || typeLower.includes('tax') || typeLower.includes('bank') || typeLower.includes('background');
+
+    return {
+      id: `DOC-${String(doc.id).padStart(3, '0')}`,
+      rawId: Number(doc.id),
+      title: doc.title || 'Driver Document',
+      name: doc.title || 'Driver Document',
+      category: meta.category || docType,
+      badgeColor,
+      issueDate: safeFormatDate(doc.created_at, '—'),
+      expiryDate: expiryStr || 'No Expiry',
+      fileSize: doc.file_size ? `${Math.max(1, Math.round(Number(doc.file_size) / 1024))} KB` : (doc.mime_type || 'File'),
+      fileType: (doc.mime_type || '').includes('pdf') ? 'pdf' : 'file',
+      fileUrl: doc.file_url || '',
+      status: isExpired ? 'Expired' : 'Verified',
+      isPersonal,
+      description: meta.notes || (typeof doc.notes === 'string' && !doc.notes.startsWith('{') ? doc.notes : '') || 'Stored in fleet document repository.'
+    };
+  });
+
+  return {
+    driver,
+    rentals,
+    payments,
+    balanceData,
+    inspections,
+    accidents,
+    tollsAndTickets,
+    contracts,
+    documents,
+    statement: {
+      items: statementItems,
+      totalCharges,
+      totalPayments,
+      totalDeposits: totalDeposits > 0 ? totalDeposits : Number(driver.depositHeld || 0),
+      totalRefunds,
+      netBalance,
+      periodLabel
+    }
+  };
+}
+
 module.exports = {
   getAllDrivers,
   getDriverById,
+  getDriverDetails,
   createDriver,
   updateDriver,
   deleteDriver

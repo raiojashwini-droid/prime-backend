@@ -132,7 +132,7 @@ function formatRental(r) {
   const repSigRow = signatures.find((s) => s.signer_role === 'owner' || s.signer_role === 'manager');
 
   const hydratedDriverSig = driverSigRow?.signature_data || (agreementStatusStr === 'Signed' ? driverName : null);
-  const hydratedRepSig = repSigRow?.signature_data || (agreementStatusStr === 'Signed' ? 'Marcus Brody (Owner)' : null);
+  const hydratedRepSig = repSigRow?.signature_data || (agreementStatusStr === 'Signed' ? 'Authorized Officer' : null);
   const hydratedSignedAt = driverSigRow?.signed_at
     ? new Date(driverSigRow.signed_at).toISOString()
     : (meta.signedAt || (agreementStatusStr === 'Signed' ? `${startStr}T09:15:00` : null));
@@ -464,7 +464,7 @@ async function createRental(data) {
     throw err;
   }
 
-  const contractNo = data.id || `PR-CTR-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+  const contractNo = data.id || '';
 
   const RENTAL_STATUS_MAP = {
     'Draft': 'draft',
@@ -483,13 +483,15 @@ async function createRental(data) {
 
   const statusVal = RENTAL_STATUS_MAP[data.status] || RENTAL_STATUS_MAP[data.agreementStatus] || 'draft';
 
-  const existingContract = await prisma.rentals.findFirst({ where: { contract_no: contractNo } });
+  const existingContract = contractNo
+    ? await prisma.rentals.findFirst({ where: { contract_no: contractNo } })
+    : null;
   const existingMeta = existingContract ? parseTermsMeta(existingContract.terms) : {};
   const metaData = buildTermsMeta(data, existingMeta);
   const termsJson = JSON.stringify(metaData);
 
   const driverFullName = `${driverEntity.first_name} ${driverEntity.last_name}`.trim();
-  const repFullName = data.agreementData?.representativeName || 'Marcus Brody (Owner)';
+  const repFullName = data.agreementData?.representativeName || 'Authorized Officer';
 
   if (existingContract) {
     const updated = await prisma.rentals.update({
@@ -529,7 +531,7 @@ async function createRental(data) {
 
   const created = await prisma.rentals.create({
     data: {
-      contract_no: contractNo,
+      contract_no: contractNo || `PENDING-${Date.now()}`,
       vehicle_id: vehicleEntity.id,
       driver_id: driverEntity.id,
       created_by: BigInt(1),
@@ -549,6 +551,13 @@ async function createRental(data) {
       terms: termsJson
     }
   });
+
+  if (!contractNo) {
+    await prisma.rentals.update({
+      where: { id: created.id },
+      data: { contract_no: `PR-CTR-${new Date().getFullYear()}-${String(created.id).padStart(4, '0')}` }
+    });
+  }
 
   await syncSignaturesForRental(created.id, data, driverFullName, repFullName);
   await syncVehicleOnRentalChange({
@@ -705,7 +714,7 @@ async function updateRental(id, updates) {
   const driverName = existing.drivers
     ? `${existing.drivers.first_name} ${existing.drivers.last_name}`.trim()
     : (updates.driver || updates.customer || 'Driver');
-  const repName = updates.agreementData?.representativeName || 'Marcus Brody (Owner)';
+  const repName = updates.agreementData?.representativeName || 'Authorized Officer';
   await syncSignaturesForRental(updated.id, updates, driverName, repName);
 
   await syncVehicleOnRentalChange({

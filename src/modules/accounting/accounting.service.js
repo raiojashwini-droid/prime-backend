@@ -547,11 +547,11 @@ async function createInvoice(data) {
     else if (s === 'partial') dbStatus = 'partially_paid';
   }
 
-  const invoiceNum = data.invoiceNumber || data.id || `INV-2026-${Math.floor(100 + Math.random() * 900)}`;
+  const invoiceNum = data.invoiceNumber || data.id || '';
 
   const insertData = {
-    invoice_number: invoiceNum,
-    customer_name: data.customer || data.driver || 'Corporate Customer',
+    invoice_number: invoiceNum || 'PENDING',
+    customer_name: data.customer || data.driver || 'Customer',
     vehicle_name: data.vehicle || 'Fleet Vehicle',
     issue_date: data.date || data.issueDate || new Date().toISOString().split('T')[0],
     due_date: data.dueDate || new Date(Date.now() + 14 * 24 * 3600 * 1000).toISOString().split('T')[0],
@@ -565,6 +565,11 @@ async function createInvoice(data) {
   };
 
   const [id] = await db('invoices').insert(insertData);
+  if (!invoiceNum) {
+    await db('invoices').where({ id }).update({
+      invoice_number: `INV-${new Date().getFullYear()}-${String(id).padStart(4, '0')}`
+    });
+  }
   return (await getAllInvoices()).find((inv) => inv.rawId === id);
 }
 

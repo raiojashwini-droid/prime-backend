@@ -58,7 +58,10 @@ async function uploadFileBuffer(file, subfolder = 'documents') {
   const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e6)}`;
 
   if (initCloudinary()) {
-    const folder = env.CLOUDINARY_FOLDER || `primeroute/${subfolder}`;
+    const configuredRoot = (env.CLOUDINARY_FOLDER || 'primeroute/documents').replace(/\/documents\/?$/i, '');
+    const folder = subfolder === 'documents' && env.CLOUDINARY_FOLDER
+      ? env.CLOUDINARY_FOLDER
+      : `${configuredRoot}/${subfolder}`;
     const resourceType = resolveCloudinaryResourceType(file.mimetype, ext);
     const publicId = resourceType === 'raw' ? `${base}-${uniqueSuffix}${ext}` : `${base}-${uniqueSuffix}`;
 

@@ -441,7 +441,7 @@ async function createInspection(data, inspectorId = 1) {
   });
 
   const [newId] = await db('inspections').insert({
-    inspection_no: data.inspectionNumber || `INSP-${Math.floor(1000 + Math.random() * 9000)}`,
+    inspection_no: data.inspectionNumber || 'PENDING',
     vehicle_id: vId,
     rental_id: rentalId,
     inspector_id: inspectorId,
@@ -456,6 +456,12 @@ async function createInspection(data, inspectorId = 1) {
     created_at: db.fn.now(),
     updated_at: db.fn.now()
   });
+
+  if (!data.inspectionNumber) {
+    await db('inspections').where({ id: newId }).update({
+      inspection_no: `INSP-${String(newId).padStart(4, '0')}`
+    });
+  }
 
   await syncInspectionPhotos(newId, checklistData.photos);
 
