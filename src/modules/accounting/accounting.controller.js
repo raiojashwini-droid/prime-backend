@@ -204,6 +204,25 @@ async function listVendors(req, res, next) {
   }
 }
 
+// 13. Sync Overview & Export Persistence
+async function getSyncStatus(req, res, next) {
+  try {
+    const data = await accountingService.getSyncStatus();
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function markTransactionsExported(req, res, next) {
+  try {
+    const data = await accountingService.markTransactionsExported(req.body || {});
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+}
+
 module.exports = {
   getStats,
   listCharges,
@@ -225,5 +244,7 @@ module.exports = {
   listDriverBalances,
   listVendors,
   reverseTransaction,
-  deleteEntry
+  deleteEntry,
+  getSyncStatus,
+  markTransactionsExported
 };

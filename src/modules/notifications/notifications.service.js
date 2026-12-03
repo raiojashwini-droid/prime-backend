@@ -346,10 +346,10 @@ async function syncLiveAlerts() {
       where: { expiry_date: { not: null } }
     }).catch(() => []),
     prisma.insurance_policies.findMany({
-      where: { expiry_date: { not: null } }
+      where: { status: 'active' }
     }).catch(() => []),
     prisma.accidents.findMany({
-      where: { status: { notIn: ['resolved', 'closed'] } },
+      where: { status: { not: 'resolved' } },
       include: { vehicles: { select: { make: true, model: true, plate: true } } }
     }).catch(() => [])
   ]);

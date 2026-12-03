@@ -127,14 +127,14 @@ function formatRecord(r, configuredStatuses = []) {
     : (cfgById?.name || STATUS_MAP[r.status] || r.status || 'Assigned');
 
   const vehicleName = r.vehicle_make && r.vehicle_model
-    ? `${r.vehicle_make} ${r.vehicle_model} (${r.vehicle_plate || 'PR-FLEET'})`
-    : `Fleet Vehicle #${r.vehicle_id}`;
+    ? `${r.vehicle_make} ${r.vehicle_model}${r.vehicle_plate ? ` (${r.vehicle_plate})` : ''}`
+    : (r.vehicle_id ? `Vehicle #${r.vehicle_id}` : 'Unassigned');
 
   const driverName = r.driver_first_name
     ? `${r.driver_first_name} ${r.driver_last_name}`
     : (r.driver_name_override || 'Unassigned / Outside Rental');
 
-  const contractNo = r.contract_number || r.rental_contract_no || (r.rental_id ? `RNT-2024-${String(r.rental_id).padStart(3, '0')}` : 'N/A');
+  const contractNo = r.contract_number || r.rental_contract_no || (r.rental_id ? `RNT-${String(r.rental_id).padStart(3, '0')}` : 'N/A');
 
   return {
     rawId: r.id,
@@ -144,7 +144,7 @@ function formatRecord(r, configuredStatuses = []) {
     issuingAuthority: r.issuing_authority,
     vehicle: vehicleName,
     vehicleId: r.vehicle_id,
-    plate: r.vehicle_plate || 'PR-FLEET',
+    plate: r.vehicle_plate || '',
     driver: driverName,
     driverId: r.driver_id || null,
     contract: contractNo,

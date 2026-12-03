@@ -8,6 +8,10 @@ router.use(authenticate);
 // Stats & KPIs
 router.get('/stats', accountingController.getStats);
 
+// Sync Overview & Batch Export
+router.get('/sync-status', accountingController.getSyncStatus);
+router.post('/sync-export', accountingController.markTransactionsExported);
+
 // Charges
 router.get('/charges', accountingController.listCharges);
 router.post('/charges', accountingController.createCharge);

@@ -113,14 +113,14 @@ async function getAllCharges() {
       rawId: c.id,
       driver: driverFullName,
       driverId: c.driver_id,
-      rental: c.rental_code || c.rental_agreement_no || 'RNT-2024-001',
+      rental: c.rental_code || c.rental_agreement_no || 'N/A',
       rentalId: c.rental_id,
       date: c.entry_date ? new Date(c.entry_date).toISOString().split('T')[0] : '',
       category: c.category || 'Weekly Lease',
       description: c.description || `${c.category || 'Lease'} charge for ${driverFullName}`,
       amount: Number(c.amount),
       status: c.status || 'Posted',
-      qboRef: c.qbo_ref || 'Pending Sync',
+      qboRef: c.qbo_ref || null,
       createdAt: c.created_at
     };
   });
@@ -137,7 +137,7 @@ async function createCharge(data) {
     category: data.category || 'Weekly Lease',
     description: data.description || `${data.category || 'Charge'} for ${driverName || 'Driver'}`,
     status: data.status || 'Posted',
-    qbo_ref: data.qboRef || `QBO-CHG-${Math.floor(1000 + Math.random() * 9000)}`,
+    qbo_ref: data.qboRef || null,
     driver_name: driverName || '',
     rental_code: rentalCode || '',
     entry_date: data.date || new Date().toISOString().split('T')[0],
@@ -172,7 +172,7 @@ async function getAllPayments() {
       rawId: p.id,
       driver: driverFullName,
       driverId: p.driver_id,
-      rental: p.rental_code || p.rental_agreement_no || 'RNT-2024-001',
+      rental: p.rental_code || p.rental_agreement_no || 'N/A',
       date: p.entry_date ? new Date(p.entry_date).toISOString().split('T')[0] : '',
       dueDate: meta.dueDate || (p.entry_date ? new Date(p.entry_date).toISOString().split('T')[0] : ''),
       method: meta.displayMethod || (p.payment_method ? p.payment_method.toUpperCase() : 'Corporate ACH'),
@@ -181,7 +181,7 @@ async function getAllPayments() {
       status: p.status || 'Paid',
       amount: Number(p.amount),
       receiptNo: meta.receiptNo || `REC-2026-${String(p.id).padStart(3, '0')}`,
-      qboRef: p.qbo_ref || 'Pending Sync',
+      qboRef: p.qbo_ref || null,
       notes: p.notes || ''
     };
   });
@@ -190,7 +190,7 @@ async function getAllPayments() {
 async function createPayment(data) {
   const { driverId, rentalId, driverName, rentalCode } = await resolveDriverAndRental(data);
 
-  const receiptNum = `REC-2026-${Math.floor(100 + Math.random() * 900)}`;
+  const receiptNum = `REC-${new Date().getUTCFullYear()}-${String(Date.now()).slice(-4)}`;
   const meta = {
     dueDate: data.dueDate || data.date || new Date().toISOString().split('T')[0],
     displayMethod: data.method || 'Corporate ACH',
@@ -207,7 +207,7 @@ async function createPayment(data) {
     reference_no: data.referenceNumber || data.refNumber || `REF-${Date.now()}`,
     notes: data.notes || 'Commercial lease remittance received.',
     status: data.status || 'Paid',
-    qbo_ref: data.qboRef || `QBO-PMT-${Math.floor(1000 + Math.random() * 9000)}`,
+    qbo_ref: data.qboRef || null,
     driver_name: driverName || '',
     rental_code: rentalCode || '',
     entry_date: data.date || new Date().toISOString().split('T')[0],
@@ -226,28 +226,34 @@ async function getAllDeposits() {
   const rows = await db('ledger_entries')
     .leftJoin('drivers', 'ledger_entries.driver_id', 'drivers.id')
     .leftJoin('rentals', 'ledger_entries.rental_id', 'rentals.id')
+    .leftJoin('vehicles', 'rentals.vehicle_id', 'vehicles.id')
     .where('ledger_entries.entry_type', 'deposit')
     .select(
       'ledger_entries.*',
       'drivers.first_name as driver_first_name',
       'drivers.last_name as driver_last_name',
-      'rentals.contract_no as rental_agreement_no'
+      'rentals.contract_no as rental_agreement_no',
+      'vehicles.make as vehicle_make',
+      'vehicles.model as vehicle_model',
+      'vehicles.plate as vehicle_plate'
     )
     .orderBy('ledger_entries.id', 'desc');
 
   return rows.map((d) => {
     const meta = safeParseJson(d.metadata, {});
     const driverFullName = d.driver_name || (d.driver_first_name ? `${d.driver_first_name} ${d.driver_last_name}`.trim() : 'Fleet Customer');
+    const joinedVehicle = d.vehicle_make ? `${d.vehicle_make} ${d.vehicle_model} (${d.vehicle_plate})` : null;
     return {
       id: `DEP-${String(d.id).padStart(3, '0')}`,
       rawId: d.id,
       driver: driverFullName,
-      vehicle: meta.vehicle || 'Toyota Camry SE (PR-2024-TC)',
-      contractId: d.rental_code || d.rental_agreement_no || 'RNT-2024-089',
+      vehicle: meta.vehicle || joinedVehicle || 'Unassigned',
+      contractId: d.rental_code || d.rental_agreement_no || 'N/A',
       heldDate: d.entry_date ? new Date(d.entry_date).toISOString().split('T')[0] : '',
       depositAmount: Number(d.amount),
       deductions: Number(meta.deductions || 0),
       balance: Number(meta.balance !== undefined ? meta.balance : d.amount),
+      qboRef: d.qbo_ref || null,
       status: d.status || 'Held in Escrow'
     };
   });
@@ -256,12 +262,22 @@ async function getAllDeposits() {
 async function createDeposit(data) {
   const { driverId, rentalId, driverName, rentalCode } = await resolveDriverAndRental(data);
 
-  const depositAmt = Number(data.depositAmount || data.amount || 500);
+  const depositAmt = Number(data.depositAmount || data.amount || 0);
   const deductionsAmt = Number(data.deductions || 0);
   const balanceAmt = depositAmt - deductionsAmt;
 
+  let vehicleStr = data.vehicle || '';
+  if (!vehicleStr && rentalId) {
+    const rVeh = await db('rentals')
+      .leftJoin('vehicles', 'rentals.vehicle_id', 'vehicles.id')
+      .where('rentals.id', rentalId)
+      .select('vehicles.make', 'vehicles.model', 'vehicles.plate')
+      .first();
+    if (rVeh?.make) vehicleStr = `${rVeh.make} ${rVeh.model} (${rVeh.plate})`;
+  }
+
   const meta = {
-    vehicle: data.vehicle || 'Toyota Camry SE',
+    vehicle: vehicleStr || 'Unassigned',
     deductions: deductionsAmt,
     balance: balanceAmt,
     ...(data.metadata || {})
@@ -330,7 +346,7 @@ async function releaseDeposit(rawId, data = {}) {
     entry_type: 'refund',
     amount: refundAmount,
     payment_method: 'bank_transfer',
-    reference_no: `ACH-REF-${Math.floor(10000 + Math.random() * 90000)}`,
+    reference_no: `ACH-REF-DEP-${existing.id}`,
     status: 'Processed',
     category: 'Security Deposit Refund',
     driver_name: existing.driver_name,
@@ -394,7 +410,7 @@ async function createRefund(data) {
     amount: Number(data.amount) || 0,
     payment_method: sanitizePaymentMethod(data.method),
     category: data.category || 'Security Deposit Refund',
-    reference_no: data.refNumber || `ACH-REF-${Date.now().toString().slice(-5)}`,
+    reference_no: data.refNumber || '',
     status: data.status || 'Processed',
     driver_name: driverName || '',
     rental_code: rentalCode || '',
@@ -404,6 +420,11 @@ async function createRefund(data) {
   };
 
   const [id] = await db('ledger_entries').insert(insertData);
+  if (!data.refNumber) {
+    await db('ledger_entries').where({ id }).update({
+      reference_no: `ACH-REF-${String(id).padStart(5, '0')}`
+    });
+  }
   return (await getAllRefunds()).find((r) => r.rawId === id);
 }
 
@@ -468,11 +489,15 @@ async function getAllInvoices() {
   const rows = await db('invoices')
     .leftJoin('drivers', 'invoices.driver_id', 'drivers.id')
     .leftJoin('rentals', 'invoices.rental_id', 'rentals.id')
+    .leftJoin('vehicles', 'rentals.vehicle_id', 'vehicles.id')
     .select(
       'invoices.*',
       'drivers.first_name as driver_first_name',
       'drivers.last_name as driver_last_name',
-      'rentals.contract_no as rental_agreement_no'
+      'rentals.contract_no as rental_agreement_no',
+      'vehicles.make as vehicle_make',
+      'vehicles.model as vehicle_model',
+      'vehicles.plate as vehicle_plate'
     )
     .orderBy('invoices.id', 'desc');
 
@@ -484,13 +509,16 @@ async function getAllInvoices() {
     else if (inv.status === 'partially_paid') statusFormatted = 'Partial';
     else if (inv.status === 'cancelled' || inv.status === 'void') statusFormatted = 'Reversed';
 
+    const joinedVeh = inv.vehicle_make ? `${inv.vehicle_make} ${inv.vehicle_model} (${inv.vehicle_plate})` : null;
+
     return {
       id: inv.invoice_number || `INV-${inv.id}`,
       rawId: inv.id,
       invoiceNumber: inv.invoice_number,
+      rentalId: inv.rental_agreement_no || (inv.rental_id ? `RNT-${inv.rental_id}` : 'N/A'),
       customer,
       driver: customer,
-      vehicle: inv.vehicle_name || 'Toyota Camry SE (PR-2024-TC)',
+      vehicle: inv.vehicle_name || joinedVeh || 'Unassigned',
       date: inv.issue_date ? new Date(inv.issue_date).toISOString().split('T')[0] : '',
       dueDate: inv.due_date ? new Date(inv.due_date).toISOString().split('T')[0] : '',
       subtotal: Number(inv.subtotal),
@@ -845,11 +873,11 @@ async function getDriverBalances() {
 
     const dMatch = dbDrivers.find((d) => `${d.first_name || ''} ${d.last_name || ''}`.trim() === name);
     const rMatch = dMatch ? dbRentals.find((r) => r.driver_id === dMatch.id) : null;
-    const vehicleStr = rMatch ? `${rMatch.make} ${rMatch.model} (${rMatch.plate})` : 'Toyota Camry SE (PR-2024-TC)';
+    const vehicleStr = rMatch ? `${rMatch.make} ${rMatch.model} (${rMatch.plate})` : 'Unassigned';
 
     return {
       driver: name,
-      driverId: dMatch ? `DRV-${dMatch.id}` : 'DRV-101',
+      driverId: dMatch ? `DRV-${dMatch.id}` : 'Unassigned',
       vehicle: vehicleStr,
       charges: dCharges,
       payments: dPayments,
@@ -861,50 +889,244 @@ async function getDriverBalances() {
   });
 }
 
+function calcPercentBadge(cur, prev, suffix = 'MoM') {
+  const c = Number(cur || 0);
+  const p = Number(prev || 0);
+  if (p === 0 && c === 0) return `0% ${suffix}`;
+  if (p === 0) return `${c > 0 ? '+' : '-'}100% ${suffix}`;
+  const pct = Math.round(((c - p) / Math.abs(p)) * 1000) / 10;
+  return `${pct > 0 ? '+' : ''}${pct}% ${suffix}`;
+}
+
+function inDateRangeUtc(dateStr, startMs, endMs) {
+  if (!dateStr) return false;
+  const t = new Date(dateStr).getTime();
+  return !isNaN(t) && t >= startMs && t <= endMs;
+}
+
 // -----------------------------------------------------------------
-// 11. FINANCIAL METRICS / TOP KPIS
+// 11. FINANCIAL METRICS / TOP KPIS & REAL BALANCE SHEET TELEMETRY
 // -----------------------------------------------------------------
 async function getAccountingStats() {
-  const charges = await getAllCharges();
-  const payables = await getAllPayables();
-  const invoices = await getAllInvoices();
-  const deposits = await getAllDeposits();
+  const [charges, payments, refunds, payables, invoices, deposits, dbVehicles, dbDrivers] = await Promise.all([
+    getAllCharges(),
+    getAllPayments(),
+    getAllRefunds(),
+    getAllPayables(),
+    getAllInvoices(),
+    getAllDeposits(),
+    db('vehicles').whereNull('archived_at').select('id', 'purchase_price', 'financing_details'),
+    db('drivers').whereNull('archived_at').select('id', 'balance', 'deposit_held')
+  ]);
+
+  const activeCharges = charges.filter((c) => c.status !== 'Reversed' && c.status !== 'Reversed & Offset');
+  const activePayables = payables.filter((p) => p.status !== 'Rejected');
 
   // Operating Revenue: sum of active charges (Excludes Escrow Deposits!)
-  const totalOperatingRevenue = charges
-    .filter((c) => c.status !== 'Reversed' && c.status !== 'Reversed & Offset')
-    .reduce((sum, c) => sum + Number(c.amount || 0), 0);
+  const totalOperatingRevenue = activeCharges.reduce((sum, c) => sum + Number(c.amount || 0), 0);
 
-  // Total Expenses: sum of approved or paid payables/expenses
-  const totalExpenses = payables
-    .filter((p) => p.status !== 'Rejected')
-    .reduce((sum, p) => sum + Number(p.amount || 0), 0);
+  // Total Expenses: sum of non-rejected payables/expenses
+  const totalExpenses = activePayables.reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
   // Net Profit
   const netProfit = totalOperatingRevenue - totalExpenses;
 
+  // Real MoM comparison (Current Month vs Previous Month in UTC)
+  const now = new Date();
+  const y = now.getUTCFullYear();
+  const m = now.getUTCMonth();
+  const curStart = Date.UTC(y, m, 1, 0, 0, 0, 0);
+  const curEnd = Date.UTC(y, m + 1, 0, 23, 59, 59, 999);
+  const prevStart = Date.UTC(y, m - 1, 1, 0, 0, 0, 0);
+  const prevEnd = Date.UTC(y, m, 0, 23, 59, 59, 999);
+
+  const curRev = activeCharges.filter((c) => inDateRangeUtc(c.date, curStart, curEnd)).reduce((s, c) => s + Number(c.amount || 0), 0);
+  const prevRev = activeCharges.filter((c) => inDateRangeUtc(c.date, prevStart, prevEnd)).reduce((s, c) => s + Number(c.amount || 0), 0);
+
+  const curExp = activePayables.filter((p) => inDateRangeUtc(p.billDate, curStart, curEnd)).reduce((s, p) => s + Number(p.amount || 0), 0);
+  const prevExp = activePayables.filter((p) => inDateRangeUtc(p.billDate, prevStart, prevEnd)).reduce((s, p) => s + Number(p.amount || 0), 0);
+
+  const curProfit = curRev - curExp;
+  const prevProfit = prevRev - prevExp;
+
   // Pending AR: Unsettled invoices
-  const totalPendingAR = invoices
-    .filter((i) => i.status === 'Pending' || i.status === 'Overdue' || i.status === 'Partial')
-    .reduce((sum, i) => sum + Number(i.balance || i.total || 0), 0);
+  const openInvoices = invoices.filter((i) => i.status === 'Pending' || i.status === 'Overdue' || i.status === 'Partial');
+  const totalPendingAR = openInvoices.reduce((sum, i) => sum + Number(i.balance || i.total || 0), 0);
+  const driverBalancesAR = dbDrivers.filter((d) => Number(d.balance || 0) > 0).reduce((s, d) => s + Number(d.balance || 0), 0);
 
   // Escrow Liabilities: Customer deposits held in escrow (Account 2100)
-  const totalEscrowLiability = deposits
-    .filter((d) => d.status !== 'Refunded / Released')
-    .reduce((sum, d) => sum + Number(d.balance || 0), 0);
+  const activeDeposits = deposits.filter((d) => d.status !== 'Refunded / Released' && d.status !== 'Reversed' && d.status !== 'Reversed & Offset');
+  const totalEscrowLiability = activeDeposits.reduce((sum, d) => sum + Number(d.balance || 0), 0);
+
+  // Real Balance Sheet metrics from DB
+  const fleetBookValue = Math.round(dbVehicles.reduce((s, v) => s + Number(v.purchase_price || 0), 0));
+  const vehicleLoanTotal = Math.round(
+    dbVehicles.reduce((s, v) => {
+      const meta = safeParseJson(v.financing_details, {});
+      return s + Number(meta.loanAmount || 0);
+    }, 0)
+  );
+  const collectedPayments = payments.filter((p) => p.status !== 'Reversed').reduce((s, p) => s + Number(p.amount || 0), 0);
+  const refundsOut = refunds.filter((r) => r.status !== 'Reversed').reduce((s, r) => s + Number(r.amount || 0), 0);
+  const paidExpensesTotal = activePayables.filter((p) => p.status === 'Paid').reduce((s, p) => s + Number(p.amount || 0), 0);
+  const netCashOperating = collectedPayments + totalEscrowLiability - refundsOut - paidExpensesTotal;
 
   return {
     totalOperatingRevenue,
     totalExpenses,
     netProfit,
     totalPendingAR,
+    driverBalancesAR,
     totalEscrowLiability,
+    revenueChange: calcPercentBadge(curRev, prevRev, 'MoM'),
+    expensesChange: calcPercentBadge(curExp, prevExp, 'MoM'),
+    profitChange: calcPercentBadge(curProfit, prevProfit, 'MoM'),
+    isRevenuePositive: curRev >= prevRev,
+    isExpensesPositive: curExp <= prevExp,
+    isProfitPositive: curProfit >= 0,
+    balanceSheet: {
+      fleetBookValue,
+      vehicleLoanTotal,
+      collectedPayments,
+      refundsOut,
+      paidExpensesTotal,
+      netCashOperating
+    },
     counts: {
-      charges: charges.length,
-      payables: payables.length,
+      charges: activeCharges.length,
+      payables: activePayables.length,
       invoices: invoices.length,
-      deposits: deposits.length
+      openInvoices: openInvoices.length,
+      deposits: activeDeposits.length,
+      dueDrivers: dbDrivers.filter((d) => Number(d.balance || 0) > 0).length
     }
+  };
+}
+
+// -----------------------------------------------------------------
+// 11B. ACCOUNTING SYNC OVERVIEW & BATCH EXPORT PERSISTENCE (DB-BACKED)
+// -----------------------------------------------------------------
+async function getSyncStatus() {
+  const [charges, payments, deposits, payables, syncSettings] = await Promise.all([
+    getAllCharges(),
+    getAllPayments(),
+    getAllDeposits(),
+    getAllPayables(),
+    db('settings')
+      .whereIn('setting_key', ['accounting_last_export_at', 'accounting_last_batch_id', 'accounting_qbo_connected'])
+      .select('setting_key', 'setting_value')
+  ]);
+
+  const settingsMap = new Map(syncSettings.map((s) => [s.setting_key, s.setting_value]));
+  const isQboConnected = settingsMap.get('accounting_qbo_connected') === 'true';
+  const lastExportAt = settingsMap.get('accounting_last_export_at') || null;
+  const lastBatchId = settingsMap.get('accounting_last_batch_id') || null;
+
+  const isValidRef = (ref) => Boolean(ref && !String(ref).toLowerCase().includes('pending'));
+
+  const items = [
+    ...charges.map((c) => ({
+      id: `REC-${c.id}`,
+      rawId: c.rawId,
+      ledgerBacked: true,
+      sourceId: c.id,
+      sourceType: c.category || 'Charge',
+      entity: c.driver,
+      sourceDate: c.date,
+      sourceAmount: c.amount,
+      qboId: isValidRef(c.qboRef) ? c.qboRef : 'Not Exported',
+      qboAccount: '4100 • Rental Operating Revenue',
+      matchStatus: isValidRef(c.qboRef) ? 'Batch Recorded' : 'Not Synced'
+    })),
+    ...payments.map((p) => ({
+      id: `REC-${p.id}`,
+      rawId: p.rawId,
+      ledgerBacked: true,
+      sourceId: p.id,
+      sourceType: `Payment (${p.method})`,
+      entity: p.driver,
+      sourceDate: p.date,
+      sourceAmount: p.amount,
+      qboId: isValidRef(p.qboRef) ? p.qboRef : 'Not Exported',
+      qboAccount: '1010 • Operating Bank Account',
+      matchStatus: isValidRef(p.qboRef) ? 'Batch Recorded' : 'Not Synced'
+    })),
+    ...deposits.map((d) => ({
+      id: `REC-${d.id}`,
+      rawId: d.rawId,
+      ledgerBacked: true,
+      sourceId: d.id,
+      sourceType: 'Escrow Security Deposit',
+      entity: d.driver,
+      sourceDate: d.heldDate,
+      sourceAmount: d.depositAmount,
+      qboId: isValidRef(d.qboRef) ? d.qboRef : 'Not Exported',
+      qboAccount: '2100 • Customer Deposits Held (Liability)',
+      matchStatus: isValidRef(d.qboRef) ? 'Batch Recorded' : 'Not Synced'
+    })),
+    ...payables.map((pay) => ({
+      id: `REC-${pay.id}`,
+      rawId: pay.rawId,
+      ledgerBacked: false,
+      sourceId: pay.id,
+      sourceType: `Vendor Bill (${pay.category})`,
+      entity: pay.vendor,
+      sourceDate: pay.billDate,
+      sourceAmount: pay.amount,
+      qboId: pay.status === 'Paid' ? 'Paid in Subledger' : 'Subledger Only',
+      qboAccount: '5000 • Fleet Operating OpEx',
+      matchStatus: pay.status === 'Paid' ? 'Settled' : 'Not Synced'
+    }))
+  ];
+
+  const unsyncedLedgerCount = items.filter((i) => i.ledgerBacked && i.matchStatus === 'Not Synced').length;
+
+  return {
+    integrationMode: isQboConnected ? 'Connected' : 'Manual Ledger & CSV Batch Export',
+    qboConnected: isQboConnected,
+    lastExportAt,
+    lastBatchId,
+    unsyncedCount: unsyncedLedgerCount,
+    totalItemsCount: items.length,
+    items
+  };
+}
+
+async function markTransactionsExported({ rawIds = [] } = {}) {
+  const nowIso = new Date().toISOString();
+  const batchRef = `BATCH-${nowIso.slice(0, 10).replace(/-/g, '')}-${String(Date.now()).slice(-4)}`;
+
+  const query = db('ledger_entries').where(function () {
+    this.whereNull('qbo_ref').orWhere('qbo_ref', '');
+  });
+
+  if (Array.isArray(rawIds) && rawIds.length > 0) {
+    query.whereIn('id', rawIds.map((id) => Number(id)).filter((n) => !isNaN(n)));
+  }
+
+  const updatedCount = await query.update({
+    qbo_ref: batchRef,
+    updated_at: db.fn.now()
+  });
+
+  const upsertSetting = async (key, val, desc) => {
+    const existing = await db('settings').where({ setting_key: key }).first();
+    if (existing) {
+      await db('settings').where({ setting_key: key }).update({ setting_value: String(val), updated_at: db.fn.now() });
+    } else {
+      await db('settings').insert({ setting_key: key, setting_value: String(val), description: desc });
+    }
+  };
+
+  await upsertSetting('accounting_last_export_at', nowIso, 'Timestamp of last manual accounting batch export');
+  await upsertSetting('accounting_last_batch_id', batchRef, 'Last accounting batch export reference ID');
+
+  const syncOverview = await getSyncStatus();
+  return {
+    batchRef,
+    exportedAt: nowIso,
+    updatedCount,
+    syncStatus: syncOverview
   };
 }
 
@@ -955,7 +1177,9 @@ module.exports = {
   // Reversals & Delete
   reverseTransaction,
   deleteEntry,
-  // Balances & Stats
+  // Balances & Stats & Sync
   getDriverBalances,
-  getAccountingStats
+  getAccountingStats,
+  getSyncStatus,
+  markTransactionsExported
 };

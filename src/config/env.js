@@ -25,7 +25,11 @@ const envSchema = z.object({
   SMTP_PASS: z.string().optional().default(''),
   MAIL_FROM: z.string().default('no-reply@primeroute.io'),
   UPLOAD_DIR: z.string().default('uploads'),
-  SEED_PASSWORD: z.string().optional().default('Password123!')
+  SEED_PASSWORD: z.string().optional().default('Password123!'),
+  CLOUDINARY_CLOUD_NAME: z.string().optional().default(''),
+  CLOUDINARY_API_KEY: z.string().optional().default(''),
+  CLOUDINARY_API_SECRET: z.string().optional().default(''),
+  CLOUDINARY_FOLDER: z.string().optional().default('primeroute/documents')
 });
 
 const parsed = envSchema.safeParse(process.env);

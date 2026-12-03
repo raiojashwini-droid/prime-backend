@@ -18,6 +18,7 @@ const documentsRoutes = require('./modules/documents/documents.routes');
 const settingsRoutes = require('./modules/settings/settings.routes');
 const notificationsRoutes = require('./modules/notifications/notifications.routes');
 const auditRoutes = require('./modules/audit/audit.routes');
+const reportsRoutes = require('./modules/reports/reports.routes');
 
 router.get('/health', async (req, res, next) => {
   try {
@@ -59,5 +60,6 @@ router.use('/settings', settingsRoutes);
 router.use('/notifications', notificationsRoutes);
 router.use('/audit-logs', auditRoutes);
 router.use('/audit', auditRoutes);
+router.use('/reports', reportsRoutes);
 
 module.exports = router;

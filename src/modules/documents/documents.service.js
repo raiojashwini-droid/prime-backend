@@ -1,4 +1,6 @@
+const path = require('path');
 const prisma = require('../../config/prisma');
+const fileStorage = require('../../utils/fileStorage');
 
 function safeFormatDate(d, fallback = null) {
   if (!d) return fallback;
@@ -9,6 +11,26 @@ function safeFormatDate(d, fallback = null) {
     if (!isNaN(parsed.getTime())) return parsed.toISOString().split('T')[0];
   } catch (err) {}
   return fallback;
+}
+
+function formatBytes(bytes) {
+  const num = Number(bytes || 0);
+  if (!num || num <= 0) return '0 KB';
+  if (num < 1024 * 1024) return `${Math.max(1, Math.round(num / 1024))} KB`;
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function inferExtensionType(doc, meta = {}) {
+  if (meta.fileType) return String(meta.fileType).toUpperCase();
+  const mime = String(doc.mime_type || '').toLowerCase();
+  if (mime.includes('pdf')) return 'PDF';
+  if (mime.includes('png')) return 'PNG';
+  if (mime.includes('jpeg') || mime.includes('jpg')) return 'JPG';
+  if (mime.includes('webp')) return 'WEBP';
+  if (mime.includes('wordprocessingml')) return 'DOCX';
+  if (mime.includes('msword')) return 'DOC';
+  const urlExt = doc.file_url ? path.extname(String(doc.file_url)).replace('.', '').toUpperCase() : '';
+  return urlExt || 'FILE';
 }
 
 function formatDocument(doc) {
@@ -42,7 +64,7 @@ function formatDocument(doc) {
 
   const uploaderName = doc.users
     ? `${doc.users.name || doc.users.email} (${doc.users.role || 'Staff'})`
-    : (meta.uploadedBy || 'Marcus Brody (Owner)');
+    : (meta.uploadedBy || 'Staff Member');
 
   let status = 'Valid';
   if (expiryStr) {
@@ -50,6 +72,12 @@ function formatDocument(doc) {
     if (diffDays < 0) status = 'Expired';
     else if (diffDays <= 30) status = 'Expiring Soon';
   }
+
+  const fileUrlStr = String(doc.file_url || '');
+  const isRemoteFile = fileUrlStr.startsWith('http://') || fileUrlStr.startsWith('https://');
+  const hasLocalFile = !isRemoteFile && Boolean(fileStorage.getLocalFilePath(fileUrlStr));
+  const hasRealFile = (isRemoteFile && !fileUrlStr.includes('storage.primeroute.io')) || hasLocalFile;
+  const computedSize = doc.file_size ? formatBytes(doc.file_size) : (meta.fileSize || '—');
 
   return {
     id: formattedId,
@@ -67,9 +95,13 @@ function formatDocument(doc) {
     uploadedBy: uploaderName,
     uploadedDate: uploadedDateStr,
     version: meta.version || (doc.document_versions?.[0] ? `v${doc.document_versions[0].version_number}.0` : 'v1.0'),
-    fileSize: meta.fileSize || `${((doc.file_size || 1500000) / (1024 * 1024)).toFixed(1)} MB`,
-    fileType: meta.fileType || (doc.mime_type?.includes('pdf') ? 'PDF' : 'JPG'),
+    fileSize: computedSize,
+    fileType: inferExtensionType(doc, meta),
+    mimeType: doc.mime_type || 'application/octet-stream',
+    originalFileName: meta.originalFileName || null,
     fileUrl: doc.file_url,
+    storageProvider: meta.storageProvider || (isRemoteFile ? 'cloudinary' : 'local'),
+    hasRealFile,
     status,
     isRestricted: Boolean(meta.isRestricted),
     versionHistory: doc.document_versions?.length
@@ -77,8 +109,8 @@ function formatDocument(doc) {
           version: `v${v.version_number}.0`,
           uploadedDate: safeFormatDate(v.created_at, uploadedDateStr),
           uploadedBy: uploaderName,
-          notes: v.change_summary || 'Document version archive',
-          fileSize: `${((v.file_size || 1500000) / (1024 * 1024)).toFixed(1)} MB`
+          notes: v.change_summary || 'Document upload',
+          fileSize: v.file_size ? formatBytes(v.file_size) : computedSize
         }))
       : [
           {
@@ -86,10 +118,38 @@ function formatDocument(doc) {
             uploadedDate: uploadedDateStr,
             uploadedBy: uploaderName,
             notes: meta.notes || 'Initial document upload',
-            fileSize: meta.fileSize || '1.8 MB'
+            fileSize: computedSize
           }
         ]
   };
+}
+
+async function findRawDocument(id) {
+  const includeRel = {
+    vehicles: true,
+    drivers: true,
+    rentals: true,
+    users: true,
+    document_versions: { orderBy: { version_number: 'desc' } }
+  };
+
+  const numId = Number(id);
+  if (!isNaN(numId) && numId > 0) {
+    const byNum = await prisma.documents.findUnique({
+      where: { id: BigInt(numId) },
+      include: includeRel
+    });
+    if (byNum) return byNum;
+  }
+
+  const all = await prisma.documents.findMany({ include: includeRel });
+  return (
+    all.find((d) => {
+      if (d.notes && d.notes.includes(String(id))) return true;
+      const formatted = `DOC-${String(Number(d.id) + 500).padStart(3, '0')}`;
+      return formatted === String(id);
+    }) || null
+  );
 }
 
 async function getAllDocuments() {
@@ -99,7 +159,7 @@ async function getAllDocuments() {
       drivers: true,
       rentals: true,
       users: true,
-      document_versions: true
+      document_versions: { orderBy: { version_number: 'desc' } }
     },
     orderBy: { id: 'desc' }
   });
@@ -108,52 +168,27 @@ async function getAllDocuments() {
 }
 
 async function getDocumentById(id) {
-  let doc = null;
-  const numId = Number(id);
-  if (!isNaN(numId) && numId > 0) {
-    doc = await prisma.documents.findUnique({
-      where: { id: BigInt(numId) },
-      include: {
-        vehicles: true,
-        drivers: true,
-        rentals: true,
-        users: true,
-        document_versions: true
-      }
-    });
-  }
-
-  if (!doc) {
-    const all = await prisma.documents.findMany({
-      include: {
-        vehicles: true,
-        drivers: true,
-        rentals: true,
-        users: true,
-        document_versions: true
-      }
-    });
-    doc = all.find((d) => {
-      if (d.notes && d.notes.includes(String(id))) return true;
-      const formatted = `DOC-${String(Number(d.id) + 500).padStart(3, '0')}`;
-      return formatted === String(id);
-    });
-  }
-
+  const doc = await findRawDocument(id);
   if (!doc) return null;
   return formatDocument(doc);
 }
 
-async function createDocument(data, userId) {
+async function createDocument(data, file, userId) {
+  const uploaded = await fileStorage.uploadFileBuffer(file, 'documents');
+  const extFromName = path.extname(file.originalname || '').replace('.', '').toUpperCase() || 'PDF';
+
   const meta = {
-    customId: data.id,
     category: data.category,
     linkedRecord: data.linkedRecord,
     relatedTo: data.relatedTo,
     isRestricted: Boolean(data.isRestricted),
     version: data.version || 'v1.0',
-    fileSize: data.fileSize || '2.1 MB',
-    fileType: data.fileType || 'PDF',
+    fileSize: formatBytes(uploaded.fileSize),
+    fileType: extFromName,
+    originalFileName: file.originalname,
+    storageProvider: uploaded.storageProvider,
+    cloudinaryPublicId: uploaded.publicId,
+    cloudinaryResourceType: uploaded.resourceType,
     uploadedBy: data.uploadedBy,
     notes: data.notes
   };
@@ -181,26 +216,38 @@ async function createDocument(data, userId) {
     } catch (e) {}
   }
 
+  const versionMatch = String(data.version || '1').match(/\d+/);
+  const versionNum = versionMatch ? Number(versionMatch[0]) : 1;
+
   const created = await prisma.documents.create({
     data: {
-      title: data.name || 'Untitled Document',
+      title: data.name || path.basename(file.originalname, path.extname(file.originalname)) || 'Untitled Document',
       document_type: (data.type || 'other').toLowerCase(),
-      file_url: data.fileUrl || '/uploads/documents/doc-sample.pdf',
-      file_size: 2100000,
-      mime_type: data.fileType === 'JPG' || data.fileType === 'PNG' ? 'image/jpeg' : 'application/pdf',
+      file_url: uploaded.fileUrl,
+      file_size: uploaded.fileSize,
+      mime_type: uploaded.mimeType,
       vehicle_id: vehicleId,
       driver_id: driverId,
       rental_id: rentalId,
       uploaded_by: userId ? BigInt(userId) : null,
       expiry_date: expiryDate,
-      notes: JSON.stringify(meta)
+      notes: JSON.stringify(meta),
+      document_versions: {
+        create: {
+          version_number: versionNum,
+          file_url: uploaded.fileUrl,
+          file_size: uploaded.fileSize,
+          uploaded_by: userId ? BigInt(userId) : null,
+          change_summary: data.notes || 'Uploaded document file'
+        }
+      }
     },
     include: {
       vehicles: true,
       drivers: true,
       rentals: true,
       users: true,
-      document_versions: true
+      document_versions: { orderBy: { version_number: 'desc' } }
     }
   });
 
@@ -208,31 +255,29 @@ async function createDocument(data, userId) {
 }
 
 async function deleteDocument(id) {
-  let doc = null;
-  const numId = Number(id);
-
-  if (!isNaN(numId) && numId > 0) {
-    doc = await prisma.documents.findUnique({ where: { id: BigInt(numId) } });
-  }
-
-  if (!doc) {
-    const all = await prisma.documents.findMany();
-    doc = all.find((d) => {
-      if (d.notes && d.notes.includes(String(id))) return true;
-      const formatted = `DOC-${String(Number(d.id) + 500).padStart(3, '0')}`;
-      return formatted === String(id);
-    });
-  }
+  const doc = await findRawDocument(id);
 
   if (doc) {
+    let meta = {};
+    try {
+      meta = doc.notes ? JSON.parse(doc.notes) : {};
+    } catch {}
+
     await prisma.documents.delete({ where: { id: doc.id } });
-    return { success: true, message: 'Document permanently deleted from database' };
+    await fileStorage.deleteStoredFile({
+      fileUrl: doc.file_url,
+      publicId: meta.cloudinaryPublicId,
+      resourceType: meta.cloudinaryResourceType
+    });
+    return { success: true, message: 'Document permanently deleted from database and storage' };
   }
 
   return { success: true, message: 'Document already removed' };
 }
 
 module.exports = {
+  formatDocument,
+  findRawDocument,
   getAllDocuments,
   getDocumentById,
   createDocument,
