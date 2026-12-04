@@ -65,6 +65,11 @@ async function getGeneralSettings() {
     map[r.setting_key] = r.setting_value;
   });
 
+  if (map['fleet_utilization_target'] === undefined) {
+    await upsertSetting('fleet_utilization_target', '85', 'Target fleet utilization benchmark percentage');
+    map['fleet_utilization_target'] = '85';
+  }
+
   return {
     company: {
       name: map['company_name'] || 'PrimeRoute Global Fleet Systems',
@@ -76,6 +81,7 @@ async function getGeneralSettings() {
       address: map['company_address'] || '500 Madison Ave, Floor 24, New York, NY 10022',
       currency: map['currency'] || 'USD ($)',
       oilChangeInterval: Number(map['oil_change_interval_miles']) || 5000,
+      fleetUtilizationTarget: Number(map['fleet_utilization_target']) || 85,
       logo: map['company_logo'] || '/primeroute-logo.png',
     },
     maintenanceIntervals: {
@@ -87,6 +93,11 @@ async function getGeneralSettings() {
 
 async function updateGeneralSettings(data) {
   const company = data.company || data;
+  const rawTarget = company.fleetUtilizationTarget !== undefined ? company.fleetUtilizationTarget : data.fleetUtilizationTarget;
+  const parsedTarget = rawTarget !== undefined && rawTarget !== '' && !isNaN(Number(rawTarget))
+    ? String(Math.min(100, Math.max(1, Math.round(Number(rawTarget)))))
+    : undefined;
+
   const updates = [
     { key: 'company_name', val: company.name, desc: 'Official registered company business name' },
     { key: 'company_tagline', val: company.tagline, desc: 'Company slogan or tagline' },
@@ -101,6 +112,11 @@ async function updateGeneralSettings(data) {
       key: 'oil_change_interval_miles',
       val: String(company.oilChangeInterval || data.maintenanceIntervals?.oilChangeMiles || 5000),
       desc: 'Standard routine oil change mileage threshold'
+    },
+    {
+      key: 'fleet_utilization_target',
+      val: parsedTarget,
+      desc: 'Target fleet utilization benchmark percentage'
     }
   ];
 

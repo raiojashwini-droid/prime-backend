@@ -432,7 +432,19 @@ async function getDashboardData({ dateRange = 'This Month', vehicleFilter, drive
   );
   const accountsDueCount = dueDrivers.length;
 
-  const benchmarkTarget = targetSetting?.setting_value ? Number(targetSetting.setting_value) || 85 : 85;
+  let resolvedTargetSetting = targetSetting;
+  if (!resolvedTargetSetting) {
+    resolvedTargetSetting = await prisma.settings.create({
+      data: {
+        setting_key: 'fleet_utilization_target',
+        setting_value: '85',
+        description: 'Target fleet utilization benchmark percentage'
+      }
+    }).catch(() => null);
+  }
+  const benchmarkTarget = resolvedTargetSetting?.setting_value
+    ? Number(resolvedTargetSetting.setting_value) || 85
+    : 85;
 
   const kpis = {
     totalVehicles,
