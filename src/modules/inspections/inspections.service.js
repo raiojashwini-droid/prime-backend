@@ -97,7 +97,7 @@ function formatInspection(row, dbPhotos = []) {
   const joinedDriver = row.driver_first_name
     ? `${row.driver_first_name} ${row.driver_last_name || ''}`.trim()
     : null;
-  const resolvedDriverName = checklist.driverName || joinedDriver || 'Unassigned';
+  const resolvedDriverName = String(checklist.driverName || joinedDriver || 'Unassigned').trim() || 'Unassigned';
 
   const hydratedPhotos = Array.isArray(checklist.photos) && checklist.photos.length > 0
     ? checklist.photos

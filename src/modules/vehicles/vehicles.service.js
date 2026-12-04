@@ -123,8 +123,8 @@ function formatVehicle(v, configuredStatuses = []) {
   const activeRental = v.rentals && v.rentals[0];
   const meta = parseFinancingMeta(v.financing_details);
   const driverName = activeRental?.drivers
-    ? `${activeRental.drivers.first_name} ${activeRental.drivers.last_name}`
-    : (meta.assignedDriver || 'Unassigned');
+    ? ([activeRental.drivers.first_name, activeRental.drivers.last_name].filter(Boolean).join(' ').trim() || 'Unassigned')
+    : ((meta.assignedDriver || '').trim() || 'Unassigned');
 
   const enumIdMatch = Object.entries(CORE_ID_TO_ENUM).find(([, eVal]) => eVal === v.status)?.[0];
   const cfgByEnumId = enumIdMatch ? configuredStatuses.find((s) => s.id === enumIdMatch) : null;

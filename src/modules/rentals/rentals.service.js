@@ -87,7 +87,7 @@ function formatRental(r) {
   const dbAmendments = Array.isArray(r.rental_amendments) ? r.rental_amendments : [];
 
   const vehicleName = v ? `${v.make} ${v.model} (${v.plate})` : 'Vehicle N/A';
-  const driverName = d ? `${d.first_name} ${d.last_name}` : 'Driver N/A';
+  const driverName = d ? ([d.first_name, d.last_name].filter(Boolean).join(' ').trim() || 'Driver N/A') : 'Driver N/A';
 
   const weeklyRent = (r.weekly_rate !== null && r.weekly_rate !== undefined) ? Number(r.weekly_rate) : 450.00;
   const deposit = (r.deposit_amount !== null && r.deposit_amount !== undefined) ? Number(r.deposit_amount) : 500.00;
