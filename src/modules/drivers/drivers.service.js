@@ -201,7 +201,7 @@ function formatDriver(d) {
 async function getAllDrivers() {
   const drivers = await prisma.drivers.findMany({
     where: { archived_at: null },
-    orderBy: { id: 'asc' }
+    orderBy: { id: 'desc' }
   });
 
   const activeRentals = await prisma.rentals.findMany({

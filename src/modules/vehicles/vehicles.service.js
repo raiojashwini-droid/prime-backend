@@ -206,7 +206,7 @@ async function getAllVehicles() {
   const [list, configuredStatuses, activeRentals, drivers] = await Promise.all([
     prisma.vehicles.findMany({
       where: { archived_at: null },
-      orderBy: { id: 'asc' }
+      orderBy: { id: 'desc' }
     }),
     getConfiguredVehicleStatuses(),
     prisma.rentals.findMany({ where: { status: 'active' } }).catch(() => []),
