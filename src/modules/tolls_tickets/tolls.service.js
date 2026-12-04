@@ -521,7 +521,77 @@ async function createTicket(data) {
   };
 
   const [id] = await db('tolls_tickets').insert(insertData);
+  await syncTicketChargeToLedger(id);
   return getTicketById(id);
+}
+
+/**
+ * Ensure a driver-charged toll/ticket creates a single idempotent charge row in ledger_entries.
+ */
+async function syncTicketChargeToLedger(ticketId) {
+  const ticket = await db('tolls_tickets').where({ id: Number(ticketId) }).first().catch(() => null);
+  if (!ticket) return;
+
+  const isCharged = Boolean(ticket.driver_charged) || ticket.status === 'charged';
+  if (!isCharged || !ticket.driver_id) return;
+
+  const existingCharge = await db('ledger_entries')
+    .where('entry_type', 'charge')
+    .whereRaw('metadata LIKE ?', [`%"ticketId":${Number(ticket.id)}%`])
+    .where(function () {
+      this.whereNull('status').orWhereNotIn('status', ['Reversed', 'Reversed & Offset']);
+    })
+    .first()
+    .catch(() => null);
+
+  if (existingCharge) return;
+
+  const chargeAmount = Number(ticket.driver_charge) || (Number(ticket.amount || 0) + Number(ticket.admin_fee || 0));
+  if (!chargeAmount || chargeAmount <= 0) return;
+
+  const driver = await db('drivers').where({ id: ticket.driver_id }).first().catch(() => null);
+  const driverName = driver ? `${driver.first_name || ''} ${driver.last_name || ''}`.trim() : '';
+
+  let rentalId = ticket.rental_id ? Number(ticket.rental_id) : null;
+  let rentalCode = ticket.contract_number && ticket.contract_number !== 'N/A' ? ticket.contract_number : '';
+
+  if (!rentalId && ticket.driver_id) {
+    const matchedRental = await db('rentals')
+      .where({ driver_id: ticket.driver_id })
+      .modify((qb) => {
+        if (ticket.vehicle_id) qb.orderByRaw('CASE WHEN vehicle_id = ? THEN 0 ELSE 1 END', [ticket.vehicle_id]);
+      })
+      .orderBy('id', 'desc')
+      .first()
+      .catch(() => null);
+    if (matchedRental) {
+      rentalId = Number(matchedRental.id);
+      if (!rentalCode) rentalCode = matchedRental.contract_no || '';
+    }
+  }
+
+  let entryDate = new Date().toISOString().split('T')[0];
+  if (ticket.violation_date) {
+    const parsed = new Date(ticket.violation_date);
+    if (!Number.isNaN(parsed.getTime())) entryDate = parsed.toISOString().split('T')[0];
+  }
+
+  await db('ledger_entries').insert({
+    driver_id: Number(ticket.driver_id),
+    rental_id: rentalId,
+    entry_type: 'charge',
+    amount: Math.round(chargeAmount * 100) / 100,
+    category: 'Toll & Fine Re-charge',
+    description: `${ticket.is_toll ? 'Toll' : 'Ticket'} #${ticket.violation_number || ticket.id} re-charged to driver`,
+    status: 'Posted',
+    driver_name: driverName,
+    rental_code: rentalCode,
+    entry_date: entryDate,
+    metadata: JSON.stringify({
+      ticketId: Number(ticket.id),
+      violationNumber: ticket.violation_number || ''
+    })
+  });
 }
 
 /**
@@ -625,6 +695,7 @@ async function updateTicket(id, updates) {
   patch.updated_at = db.fn.now();
 
   await db('tolls_tickets').where({ id: numId }).update(patch);
+  await syncTicketChargeToLedger(numId);
   return getTicketById(numId);
 }
 
@@ -722,6 +793,9 @@ async function updateWorkflow(id, action, payload = {}) {
   }
 
   await db('tolls_tickets').where({ id: numId }).update(patch);
+  if (action === 'charge_driver') {
+    await syncTicketChargeToLedger(numId);
+  }
   return getTicketById(numId);
 }
 

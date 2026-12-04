@@ -1,5 +1,6 @@
 const prisma = require('../../config/prisma');
 const db = require('../../config/db');
+const { REVERSED_STATUSES, getDriverLedgerBalanceMap } = require('../accounting/ledgerBalance.helper');
 
 function safeFormatDate(d, fallback = '') {
   if (!d) return fallback;
@@ -138,6 +139,31 @@ async function syncDriverVehicleAssignment(driverId, newDriverName, targetVehicl
   }
 }
 
+async function postOpeningBalanceCharge(driverId, driverName, amount) {
+  const numAmt = Number(amount);
+  if (!driverId || isNaN(numAmt) || numAmt <= 0) return;
+
+  const latestRental = await db('rentals')
+    .where({ driver_id: Number(driverId) })
+    .orderBy('id', 'desc')
+    .first()
+    .catch(() => null);
+
+  await db('ledger_entries').insert({
+    driver_id: Number(driverId),
+    rental_id: latestRental ? Number(latestRental.id) : null,
+    entry_type: 'charge',
+    amount: Math.round(numAmt * 100) / 100,
+    category: 'Opening Balance',
+    description: `Initial opening balance for ${driverName || 'Driver'}`,
+    status: 'Posted',
+    driver_name: driverName || '',
+    rental_code: latestRental?.contract_no || '',
+    entry_date: new Date().toISOString().split('T')[0],
+    metadata: JSON.stringify({ source: 'driver_onboarding_opening_balance' })
+  });
+}
+
 function formatDriver(d) {
   const activeRental = d.rentals && d.rentals[0];
   const linkedVehicle = activeRental?.vehicles || d.assignedVehicle || null;
@@ -183,7 +209,7 @@ function formatDriver(d) {
     vehicle: vehicleName,
     vehicleId: resolvedVehicleId,
     status: statusMap[d.status] || 'Active',
-    balance: Number(d.balance) || 0,
+    balance: d.ledgerBalance !== undefined ? Number(d.ledgerBalance) : (Number(d.balance) || 0),
     depositHeld: Number(d.deposit_held || 0),
     address: meta.address || '',
     dob: meta.dob || '',
@@ -231,11 +257,14 @@ async function getAllDrivers() {
     }
   }
 
+  const balanceMap = await getDriverLedgerBalanceMap(drivers.map((d) => Number(d.id)));
+
   return drivers.map((d) => {
     const driverRentals = rentalsByDriver.get(String(d.id)) || [];
     const fullName = [d.first_name, d.last_name].filter(Boolean).join(' ').trim().toLowerCase();
     const assignedVehicle = driverRentals.length === 0 ? (assignedVehicleByDriverName.get(fullName) || null) : null;
-    return formatDriver({ ...d, rentals: driverRentals, assignedVehicle });
+    const ledgerBalance = balanceMap.get(Number(d.id))?.netBalance ?? 0;
+    return formatDriver({ ...d, rentals: driverRentals, assignedVehicle, ledgerBalance });
   });
 }
 
@@ -325,7 +354,10 @@ async function getDriverById(id) {
     throw err;
   }
 
-  return formatDriver(d);
+  const balanceMap = await getDriverLedgerBalanceMap([Number(d.id)]);
+  const ledgerBalance = balanceMap.get(Number(d.id))?.netBalance ?? 0;
+
+  return formatDriver({ ...d, ledgerBalance });
 }
 
 async function createDriver(data) {
@@ -374,6 +406,7 @@ async function createDriver(data) {
   });
 
   if (existing) {
+    const openingBalance = data.balance !== undefined && !isNaN(parseFloat(data.balance)) ? parseFloat(data.balance) : 0;
     const updated = await prisma.drivers.update({
       where: { id: existing.id },
       data: {
@@ -385,7 +418,7 @@ async function createDriver(data) {
         license_state: data.licenseState || data.state || existing.license_state || 'NY',
         license_expiry: data.licenseExpiry ? new Date(data.licenseExpiry) : (existing.license_expiry || new Date('2026-12-31')),
         status: statusVal,
-        balance: data.balance !== undefined && !isNaN(parseFloat(data.balance)) ? parseFloat(data.balance) : existing.balance,
+        balance: 0.00,
         deposit_held: data.depositHeld !== undefined && !isNaN(parseFloat(data.depositHeld)) ? parseFloat(data.depositHeld) : existing.deposit_held,
         notes: notesJson,
         archived_at: null
@@ -394,9 +427,13 @@ async function createDriver(data) {
     if (data.vehicle !== undefined || data.vehicleId !== undefined) {
       await syncDriverVehicleAssignment(updated.id, fullName, data.vehicle ?? data.vehicleId);
     }
+    if (openingBalance > 0) {
+      await postOpeningBalanceCharge(updated.id, fullName, openingBalance);
+    }
     return getDriverById(Number(updated.id));
   }
 
+  const openingBalance = data.balance !== undefined && !isNaN(parseFloat(data.balance)) ? parseFloat(data.balance) : 0;
   const created = await prisma.drivers.create({
     data: {
       first_name: firstName,
@@ -407,7 +444,7 @@ async function createDriver(data) {
       license_state: data.licenseState || data.state || 'NY',
       license_expiry: data.licenseExpiry ? new Date(data.licenseExpiry) : new Date('2026-12-31'),
       status: statusVal,
-      balance: data.balance !== undefined && !isNaN(parseFloat(data.balance)) ? parseFloat(data.balance) : 0.00,
+      balance: 0.00,
       deposit_held: data.depositHeld !== undefined && !isNaN(parseFloat(data.depositHeld)) ? parseFloat(data.depositHeld) : 500.00,
       notes: notesJson
     }
@@ -415,6 +452,9 @@ async function createDriver(data) {
 
   if (data.vehicle !== undefined || data.vehicleId !== undefined) {
     await syncDriverVehicleAssignment(created.id, fullName, data.vehicle ?? data.vehicleId);
+  }
+  if (openingBalance > 0) {
+    await postOpeningBalanceCharge(created.id, fullName, openingBalance);
   }
 
   return getDriverById(Number(created.id));
@@ -459,10 +499,6 @@ async function updateDriver(id, updates) {
   }
   if (updates.status) {
     dataToUpdate.status = statusMap[updates.status] || 'active';
-  }
-  if (updates.balance !== undefined) {
-    const parsedBal = parseFloat(updates.balance);
-    if (!isNaN(parsedBal)) dataToUpdate.balance = parsedBal;
   }
   if (updates.depositHeld !== undefined) {
     const parsedDep = parseFloat(updates.depositHeld);
@@ -603,7 +639,11 @@ async function getDriverDetails(id) {
     throw err;
   }
 
-  const driver = formatDriver(driverEntity);
+  const balanceMap = await getDriverLedgerBalanceMap([Number(driverEntity.id)]);
+  const driver = formatDriver({
+    ...driverEntity,
+    ledgerBalance: balanceMap.get(Number(driverEntity.id))?.netBalance ?? 0
+  });
   const dId = Number(driver.dbId);
 
   const rentalRows = await db('rentals')
@@ -761,32 +801,43 @@ async function getDriverDetails(id) {
       notes: le.notes || ''
     }));
 
-  // Build Statement Items chronologically
+  // Build Statement Items chronologically from active ledger_entries
   let runningBal = 0;
   const statementItems = ledgerRows.map((le) => {
     const amt = Number(le.amount || 0);
     const type = le.entry_type;
+    const statusStr = String(le.status || '').trim();
+    const isReversed = REVERSED_STATUSES.has(statusStr) || type === 'reversal';
+
     let debit = 0;
     let credit = 0;
     let deposit = 0;
     let refund = 0;
     let typeLabel = le.category || type;
 
-    if (type === 'charge') {
+    if (isReversed) {
+      typeLabel = type === 'reversal' ? (le.category || 'Reversal Audit') : `${typeLabel} (${statusStr})`;
+    } else if (type === 'charge') {
       debit = amt;
       runningBal += amt;
       typeLabel = le.category || 'Charge';
     } else if (type === 'payment') {
-      credit = amt;
-      runningBal -= amt;
+      if (!statusStr || statusStr === 'Paid' || statusStr === 'Cleared') {
+        credit = amt;
+        runningBal -= amt;
+      }
       typeLabel = le.category || 'Payment';
     } else if (type === 'deposit') {
       deposit = amt;
       typeLabel = le.category || 'Deposit';
-    } else if (type === 'refund' || type === 'credit' || type === 'adjustment') {
-      refund = amt;
-      runningBal -= amt;
-      typeLabel = le.category || 'Refund/Credit';
+    } else if (type === 'credit' || type === 'adjustment') {
+      if (!statusStr || statusStr === 'Applied') {
+        refund = amt;
+        runningBal -= amt;
+      }
+      typeLabel = le.category || 'Credit / Adjustment';
+    } else if (type === 'refund') {
+      typeLabel = le.category || 'Deposit Refund';
     }
 
     return {
@@ -805,8 +856,7 @@ async function getDriverDetails(id) {
   const totalPayments = Math.round(statementItems.reduce((s, i) => s + i.credit, 0) * 100) / 100;
   const totalDeposits = Math.round(statementItems.reduce((s, i) => s + i.deposit, 0) * 100) / 100;
   const totalRefunds = Math.round(statementItems.reduce((s, i) => s + i.refund, 0) * 100) / 100;
-  const computedNet = Math.max(0, Math.round((totalCharges - totalPayments - totalRefunds) * 100) / 100);
-  const netBalance = Number(driver.balance || 0) > 0 ? Number(driver.balance) : computedNet;
+  const netBalance = Math.max(0, Math.round((totalCharges - totalPayments - totalRefunds) * 100) / 100);
 
   const firstStmtDate = statementItems[0]?.date;
   const lastStmtDate = statementItems[statementItems.length - 1]?.date;

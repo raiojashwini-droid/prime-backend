@@ -785,6 +785,8 @@ async function reverseTransaction(data) {
 
   // Create linked correction entry in ledger
   const correctionData = {
+    driver_id: originalRecord?.driver_id || null,
+    rental_id: originalRecord?.rental_id || null,
     entry_type: 'reversal',
     amount: -Math.abs(amount),
     category: 'Reversal / Linked Correction',
@@ -839,12 +841,16 @@ async function getDriverBalances() {
   const credits = await getAllCredits();
   const deposits = await getAllDeposits();
 
-  // Get distinct driver names
+  // Get distinct driver names (excluding pure reversal audit rows from balance math)
+  const activeCredits = credits.filter(
+    (cr) => !String(cr.id || '').startsWith('REV-') && cr.status !== 'Reversed' && cr.status !== 'Reversed & Offset'
+  );
+
   const driverNames = Array.from(new Set([
     ...charges.map((c) => c.driver),
     ...payments.map((p) => p.driver),
     ...deposits.map((d) => d.driver),
-    ...credits.map((cr) => cr.driver)
+    ...activeCredits.map((cr) => cr.driver)
   ])).filter(Boolean);
 
   const dbDrivers = await db('drivers').select('id', 'first_name', 'last_name');
@@ -858,10 +864,10 @@ async function getDriverBalances() {
       .reduce((sum, c) => sum + Number(c.amount || 0), 0);
 
     const dPayments = payments
-      .filter((p) => p.driver === name && p.status === 'Paid')
+      .filter((p) => p.driver === name && (p.status === 'Paid' || p.status === 'Cleared'))
       .reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
-    const dCredits = credits
+    const dCredits = activeCredits
       .filter((cr) => cr.driver === name && cr.status === 'Applied')
       .reduce((sum, cr) => sum + Number(cr.amount || 0), 0);
 

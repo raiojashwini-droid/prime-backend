@@ -1,5 +1,6 @@
 const prisma = require('../../config/prisma');
 const notificationsService = require('../notifications/notifications.service');
+const { getDriverLedgerBalanceMap } = require('../accounting/ledgerBalance.helper');
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -424,9 +425,10 @@ async function getDashboardData({ dateRange = 'This Month', vehicleFilter, drive
     inDateRange(v.created_at, bounds.currentStart, bounds.currentEnd)
   ).length;
 
-  const dueDrivers = filteredDrivers.filter((d) => Number(d.balance || 0) > 0);
+  const ledgerBalanceMap = await getDriverLedgerBalanceMap(filteredDrivers.map((d) => Number(d.id)));
+  const dueDrivers = filteredDrivers.filter((d) => (ledgerBalanceMap.get(Number(d.id))?.netBalance ?? 0) > 0);
   const outstandingBalances = Math.round(
-    dueDrivers.reduce((sum, d) => sum + Number(d.balance || 0), 0)
+    dueDrivers.reduce((sum, d) => sum + (ledgerBalanceMap.get(Number(d.id))?.netBalance ?? 0), 0)
   );
   const accountsDueCount = dueDrivers.length;
 
