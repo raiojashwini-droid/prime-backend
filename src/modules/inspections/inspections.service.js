@@ -166,11 +166,18 @@ function formatAccident(row) {
   const dateStr = dateObj.toISOString().split('T')[0];
 
   const statusMap = {
-    reported: 'Reported',
-    under_investigation: 'Under Investigation',
-    repair_pending: 'Repair Pending',
-    resolved: 'Resolved'
+    reported: 'Open',
+    under_investigation: 'Under Review',
+    repair_pending: 'Repairs In Progress',
+    resolved: 'Settled'
   };
+
+  const insurancePaid = Number(details.insurancePaid || 0);
+  const driverRecovered = Number(details.driverRecovered || 0);
+  const amountRecovered = Number(
+    details.amountRecovered !== undefined ? details.amountRecovered : (insurancePaid + driverRecovered)
+  );
+  const resolvedDisplayStatus = details.resolutionStatus || statusMap[row.status] || row.status || 'Open';
 
   return {
     id: `ACC-${String(row.id).padStart(3, '0')}`,
@@ -186,25 +193,32 @@ function formatAccident(row) {
       : 'Unassigned',
     driverId: row.driver_id ? `DRV-${String(row.driver_id).padStart(3, '0')}` : null,
     location: row.location || '',
-    policeReportNumber: row.police_report_no || 'N/A',
-    thirdPartyInfo: details.thirdPartyInfo || 'None reported',
+    policeReportNumber: row.police_report_no && row.police_report_no !== 'N/A' ? row.police_report_no : '',
+    thirdPartyInfo: details.thirdPartyInfo && details.thirdPartyInfo !== 'None reported' ? details.thirdPartyInfo : '',
     damage: row.description || '',
     damageDescription: row.description || '',
     repairEstimate: Number(row.estimated_damage || details.repairEstimate || 0),
-    repairInvoiceNumber: details.repairInvoiceNumber || 'N/A',
-    repairInvoiceAmount: Number(details.repairInvoiceAmount || row.estimated_damage || 0),
-    repairInvoiceFile: details.repairInvoiceFile || null,
+    repairInvoiceNumber: details.repairInvoiceNumber && details.repairInvoiceNumber !== 'N/A' ? details.repairInvoiceNumber : '',
+    repairInvoiceAmount: Number(details.repairInvoiceAmount !== undefined ? details.repairInvoiceAmount : (row.estimated_damage || 0)),
+    repairInvoiceFile: details.repairInvoiceFile || '',
+    assignedShop: details.assignedShop || '',
     insuranceCarrier: details.insuranceCarrier || '',
-    claimNumber: details.claimNumber || 'N/A',
-    linkedPolicyId: details.linkedPolicyId || '',
+    claimNumber: details.claimNumber && details.claimNumber !== 'N/A' ? details.claimNumber : '',
+    linkedPolicyId: details.linkedPolicyId ? String(details.linkedPolicyId) : '',
     deductibleTerms: details.deductibleTerms || '',
     deductibleAmount: Number(details.deductibleAmount !== undefined ? details.deductibleAmount : 0),
+    driverCharge: Number(details.driverCharge !== undefined ? details.driverCharge : 0),
+    insurancePaid,
+    driverRecovered,
+    amountRecovered,
     driverLiabilityStatus: details.driverLiabilityStatus || 'Under Review',
     driverChargeStatus: details.driverChargeStatus || 'Pending Assessment',
-    driverInvoiceNumber: details.driverInvoiceNumber || 'N/A',
+    driverInvoiceNumber: details.driverInvoiceNumber && details.driverInvoiceNumber !== 'N/A' ? details.driverInvoiceNumber : '',
     driverPaymentStatus: details.driverPaymentStatus || 'Pending',
-    status: statusMap[row.status] || row.status || 'Reported',
+    status: resolvedDisplayStatus,
+    resolutionStatus: resolvedDisplayStatus,
     rawStatus: row.status,
+    notes: details.notes || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -606,6 +620,108 @@ async function getAccidentById(id) {
   return formatAccident(row);
 }
 
+const ACCIDENT_STATUS_TO_DB = {
+  Open: 'reported',
+  Reported: 'reported',
+  'Under Review': 'under_investigation',
+  'Under Investigation': 'under_investigation',
+  Disputed: 'under_investigation',
+  'Repairs In Progress': 'repair_pending',
+  'Repair Pending': 'repair_pending',
+  Settled: 'resolved',
+  Resolved: 'resolved'
+};
+
+/**
+ * Idempotently sync an assessed accident driver charge into Accounting ledger_entries.
+ */
+async function syncAccidentChargeToLedger(accidentId) {
+  const row = await db('accidents').where({ id: Number(accidentId) }).first().catch(() => null);
+  if (!row || !row.driver_id) return;
+
+  let details = {};
+  try {
+    details = typeof row.details === 'string' ? JSON.parse(row.details) : (row.details || {});
+  } catch {
+    details = {};
+  }
+
+  const chargeAmount = Number(details.driverCharge || 0);
+  const existingLedger = await db('ledger_entries')
+    .where('entry_type', 'charge')
+    .whereRaw('metadata LIKE ?', [`%"accidentId":${Number(row.id)}%`])
+    .where(function () {
+      this.whereNull('status').orWhereNotIn('status', ['Reversed', 'Reversed & Offset']);
+    })
+    .first()
+    .catch(() => null);
+
+  if (!chargeAmount || chargeAmount <= 0) return;
+
+  const driver = await db('drivers').where({ id: row.driver_id }).first().catch(() => null);
+  const driverName = driver ? `${driver.first_name || ''} ${driver.last_name || ''}`.trim() : '';
+
+  let rentalId = row.rental_id ? Number(row.rental_id) : null;
+  let rentalCode = '';
+  if (rentalId) {
+    const r = await db('rentals').where({ id: rentalId }).first().catch(() => null);
+    if (r) rentalCode = r.contract_no || '';
+  } else {
+    const r = await db('rentals')
+      .where({ driver_id: row.driver_id })
+      .modify((qb) => {
+        if (row.vehicle_id) qb.orderByRaw('CASE WHEN vehicle_id = ? THEN 0 ELSE 1 END', [row.vehicle_id]);
+      })
+      .orderBy('id', 'desc')
+      .first()
+      .catch(() => null);
+    if (r) {
+      rentalId = Number(r.id);
+      rentalCode = r.contract_no || '';
+    }
+  }
+
+  let entryDate = new Date().toISOString().split('T')[0];
+  if (row.accident_date) {
+    const parsed = new Date(row.accident_date);
+    if (!Number.isNaN(parsed.getTime())) entryDate = parsed.toISOString().split('T')[0];
+  }
+
+  const roundedAmt = Math.round(chargeAmount * 100) / 100;
+  const desc = `Accident #ACC-${String(row.id).padStart(3, '0')} driver deductible / damage charge${details.claimNumber ? ` (Claim ${details.claimNumber})` : ''}`;
+
+  if (existingLedger) {
+    await db('ledger_entries').where({ id: existingLedger.id }).update({
+      driver_id: Number(row.driver_id),
+      rental_id: rentalId,
+      amount: roundedAmt,
+      description: desc,
+      driver_name: driverName,
+      rental_code: rentalCode,
+      entry_date: entryDate,
+      updated_at: db.fn.now()
+    });
+    return;
+  }
+
+  await db('ledger_entries').insert({
+    driver_id: Number(row.driver_id),
+    rental_id: rentalId,
+    entry_type: 'charge',
+    amount: roundedAmt,
+    category: 'Accident Deductible',
+    description: desc,
+    status: 'Posted',
+    driver_name: driverName,
+    rental_code: rentalCode,
+    entry_date: entryDate,
+    metadata: JSON.stringify({
+      accidentId: Number(row.id),
+      claimNumber: details.claimNumber || ''
+    })
+  });
+}
+
 /**
  * Create an accident
  */
@@ -630,27 +746,31 @@ async function createAccident(data) {
     if (r) rentalId = r.id;
   }
 
-  const statusMap = {
-    Reported: 'reported',
-    'Under Investigation': 'under_investigation',
-    'Repair Pending': 'repair_pending',
-    Resolved: 'resolved',
-    Settled: 'resolved'
-  };
+  const insurancePaid = Number(data.insurancePaid || 0);
+  const driverRecovered = Number(data.driverRecovered || 0);
+  const amountRecovered = Number(
+    data.amountRecovered !== undefined ? data.amountRecovered : (insurancePaid + driverRecovered)
+  );
+  const displayResolutionStatus = data.resolutionStatus || data.status || 'Open';
 
   const details = {
     thirdPartyInfo: data.thirdPartyInfo || '',
     repairEstimate: Number(data.repairEstimate || 0),
     repairInvoiceNumber: data.repairInvoiceNumber || '',
-    repairInvoiceAmount: Number(data.repairInvoiceAmount || data.repairEstimate || 0),
-    repairInvoiceFile: data.repairInvoiceFile || null,
+    repairInvoiceAmount: Number(data.repairInvoiceAmount !== undefined ? data.repairInvoiceAmount : (data.repairEstimate || 0)),
+    repairInvoiceFile: data.repairInvoiceFile || '',
     insuranceCarrier: data.insuranceCarrier || '',
     claimNumber: data.claimNumber || '',
-    linkedPolicyId: data.linkedPolicyId || '',
+    linkedPolicyId: data.linkedPolicyId ? String(data.linkedPolicyId) : '',
     deductibleTerms: data.deductibleTerms || '',
     deductibleAmount: Number(data.deductibleAmount !== undefined ? data.deductibleAmount : 0),
+    driverCharge: Number(data.driverCharge !== undefined ? data.driverCharge : 0),
+    insurancePaid,
+    driverRecovered,
+    amountRecovered,
+    resolutionStatus: displayResolutionStatus,
     driverLiabilityStatus: data.driverLiabilityStatus || 'Under Review',
-    driverChargeStatus: data.driverChargeStatus || 'Pending Assessment',
+    driverChargeStatus: Number(data.driverCharge || 0) > 0 ? 'Billed to Driver' : (data.driverChargeStatus || 'Pending Assessment'),
     driverInvoiceNumber: data.driverInvoiceNumber || '',
     driverPaymentStatus: data.driverPaymentStatus || 'Pending',
     assignedShop: data.assignedShop || '',
@@ -661,17 +781,18 @@ async function createAccident(data) {
     vehicle_id: vId,
     driver_id: dId || null,
     rental_id: rentalId,
-    accident_date: data.incidentDate ? `${data.incidentDate} 12:00:00` : db.fn.now(),
-    location: data.location || 'Fleet Area',
+    accident_date: data.incidentDate ? `${String(data.incidentDate).split('T')[0]} 12:00:00` : db.fn.now(),
+    location: data.location || '',
     description: data.damage || data.damageDescription || '',
     police_report_no: data.policeReportNumber || '',
     estimated_damage: Number(data.repairEstimate || 0),
-    status: statusMap[data.status] || 'reported',
+    status: ACCIDENT_STATUS_TO_DB[displayResolutionStatus] || 'reported',
     details: JSON.stringify(details),
     created_at: db.fn.now(),
     updated_at: db.fn.now()
   });
 
+  await syncAccidentChargeToLedger(newId);
   return getAccidentById(newId);
 }
 
@@ -697,19 +818,37 @@ async function updateAccident(id, updates) {
   }
 
   const patch = { updated_at: db.fn.now() };
-  if (updates.location) patch.location = updates.location;
-  if (updates.damage || updates.damageDescription) patch.description = updates.damage || updates.damageDescription;
-  if (updates.policeReportNumber) patch.police_report_no = updates.policeReportNumber;
+  if (updates.vehicle || updates.vehicleId || updates.plate) {
+    const vId = await resolveVehicleId(updates.vehicleId || updates.vehicle || updates.plate);
+    if (vId) patch.vehicle_id = vId;
+  }
+  if (updates.driver !== undefined || updates.driverId !== undefined) {
+    if (updates.driver === 'Unassigned' || updates.driver === '') {
+      patch.driver_id = null;
+    } else {
+      let dId = await resolveDriverId(updates.driverId || updates.driver);
+      if (!dId && updates.driver) {
+        const matchD = await db('drivers')
+          .whereRaw('LOWER(CONCAT(first_name, " ", COALESCE(last_name, ""))) LIKE ?', [`%${String(updates.driver).trim().toLowerCase()}%`])
+          .first();
+        if (matchD) dId = matchD.id;
+      }
+      if (dId) patch.driver_id = dId;
+    }
+  }
+  if (updates.incidentDate) {
+    patch.accident_date = `${String(updates.incidentDate).split('T')[0]} 12:00:00`;
+  }
+  if (updates.location !== undefined) patch.location = updates.location;
+  if (updates.damage !== undefined || updates.damageDescription !== undefined) {
+    patch.description = updates.damage !== undefined ? updates.damage : updates.damageDescription;
+  }
+  if (updates.policeReportNumber !== undefined) patch.police_report_no = updates.policeReportNumber;
   if (updates.repairEstimate !== undefined) patch.estimated_damage = Number(updates.repairEstimate);
 
-  const statusMap = {
-    Reported: 'reported',
-    'Under Investigation': 'under_investigation',
-    'Repair Pending': 'repair_pending',
-    Resolved: 'resolved'
-  };
-  if (updates.status && statusMap[updates.status]) {
-    patch.status = statusMap[updates.status];
+  const nextDisplayStatus = updates.resolutionStatus || updates.status;
+  if (nextDisplayStatus && ACCIDENT_STATUS_TO_DB[nextDisplayStatus]) {
+    patch.status = ACCIDENT_STATUS_TO_DB[nextDisplayStatus];
   }
 
   let existingDetails = {};
@@ -717,10 +856,37 @@ async function updateAccident(id, updates) {
     existingDetails = JSON.parse(existing.details || '{}');
   } catch (e) {}
 
-  const mergedDetails = { ...existingDetails, ...updates };
+  const mergedDetails = {
+    ...existingDetails,
+    ...updates,
+    linkedPolicyId: updates.linkedPolicyId !== undefined
+      ? (updates.linkedPolicyId ? String(updates.linkedPolicyId) : '')
+      : (existingDetails.linkedPolicyId || ''),
+    repairInvoiceFile: updates.repairInvoiceFile !== undefined
+      ? (updates.repairInvoiceFile || '')
+      : (existingDetails.repairInvoiceFile || ''),
+    assignedShop: updates.assignedShop !== undefined
+      ? updates.assignedShop
+      : (existingDetails.assignedShop || ''),
+    driverCharge: updates.driverCharge !== undefined
+      ? Number(updates.driverCharge || 0)
+      : Number(existingDetails.driverCharge || 0),
+    insurancePaid: updates.insurancePaid !== undefined
+      ? Number(updates.insurancePaid || 0)
+      : Number(existingDetails.insurancePaid || 0),
+    driverRecovered: updates.driverRecovered !== undefined
+      ? Number(updates.driverRecovered || 0)
+      : Number(existingDetails.driverRecovered || 0),
+    notes: updates.notes !== undefined ? updates.notes : (existingDetails.notes || '')
+  };
+  mergedDetails.amountRecovered = mergedDetails.insurancePaid + mergedDetails.driverRecovered;
+  if (nextDisplayStatus) mergedDetails.resolutionStatus = nextDisplayStatus;
+  if (mergedDetails.driverCharge > 0) mergedDetails.driverChargeStatus = 'Billed to Driver';
+
   patch.details = JSON.stringify(mergedDetails);
 
   await db('accidents').where({ id: numId }).update(patch);
+  await syncAccidentChargeToLedger(numId);
   return getAccidentById(numId);
 }
 
