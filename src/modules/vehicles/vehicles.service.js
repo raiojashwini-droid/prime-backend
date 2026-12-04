@@ -106,7 +106,7 @@ function buildFinancingDetails(data = {}, existingMeta = {}) {
   if (data.type !== undefined) meta.type = data.type;
   if (data.fuel !== undefined) meta.fuel = data.fuel;
   if (data.transmission !== undefined) meta.transmission = data.transmission;
-  if (data.dailyRate !== undefined && data.dailyRate !== '') meta.dailyRate = Number(data.dailyRate) || 65;
+  if (data.dailyRate !== undefined && data.dailyRate !== '') meta.dailyRate = Number(data.dailyRate) || 0;
   if (data.insuranceExpiry !== undefined) meta.insuranceExpiry = data.insuranceExpiry;
   if (data.registrationExpiry !== undefined) meta.registrationExpiry = data.registrationExpiry;
   if (data.notes !== undefined) meta.notes = data.notes;
@@ -198,8 +198,51 @@ function formatVehicle(v, configuredStatuses = []) {
     registrationExpiry: meta.registrationExpiry || '',
     notes: meta.notes ?? '',
     image: meta.imageUrl || meta.image || DEFAULT_VEHICLE_PLACEHOLDER,
-    dailyRate: activeRental ? Math.round(Number(activeRental.weekly_rate) / 7) : (Number(meta.dailyRate) || 0)
+    dailyRate: activeRental ? Math.round(Number(activeRental.weekly_rate) / 7) : (Number(meta.dailyRate) || 0),
+    revenueMtd: Number(v.revenueMtd || 0)
   };
+}
+
+/**
+ * Compute real current-month (MTD) revenue per vehicle from active MySQL ledger charges.
+ */
+async function getVehicleMtdRevenueMap(vehicleIds = []) {
+  const ids = vehicleIds.map((id) => Number(id)).filter((n) => !Number.isNaN(n) && n > 0);
+  const revenueMap = new Map();
+  if (ids.length === 0) return revenueMap;
+
+  const vehicleRentals = await db('rentals')
+    .whereIn('vehicle_id', ids)
+    .select('id', 'vehicle_id')
+    .catch(() => []);
+
+  if (vehicleRentals.length === 0) return revenueMap;
+
+  const rentalToVehicle = new Map(vehicleRentals.map((r) => [Number(r.id), Number(r.vehicle_id)]));
+  const rentalIds = Array.from(rentalToVehicle.keys());
+
+  const now = new Date();
+  const curStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0));
+  const curEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999));
+
+  const charges = await db('ledger_entries')
+    .whereIn('rental_id', rentalIds)
+    .where('entry_type', 'charge')
+    .where(function () {
+      this.whereNull('status').orWhereNotIn('status', ['Reversed', 'Reversed & Offset']);
+    })
+    .select('rental_id', 'amount', 'entry_date', 'created_at')
+    .catch(() => []);
+
+  for (const ch of charges) {
+    const dt = ch.entry_date ? new Date(ch.entry_date) : (ch.created_at ? new Date(ch.created_at) : null);
+    if (!dt || Number.isNaN(dt.getTime()) || dt < curStart || dt > curEnd) continue;
+    const vId = rentalToVehicle.get(Number(ch.rental_id));
+    if (!vId) continue;
+    revenueMap.set(vId, Math.round(((revenueMap.get(vId) || 0) + Number(ch.amount || 0)) * 100) / 100);
+  }
+
+  return revenueMap;
 }
 
 async function getAllVehicles() {
@@ -213,6 +256,7 @@ async function getAllVehicles() {
     prisma.drivers.findMany().catch(() => [])
   ]);
 
+  const revenueMap = await getVehicleMtdRevenueMap(list.map((v) => v.id));
   const driverMap = new Map(drivers.map((d) => [String(d.id), d]));
 
   const rentalsByVehicle = new Map();
@@ -223,7 +267,8 @@ async function getAllVehicles() {
 
   return list.map((v) => {
     const vRentals = rentalsByVehicle.get(String(v.id)) || [];
-    return formatVehicle({ ...v, rentals: vRentals }, configuredStatuses);
+    const revenueMtd = revenueMap.get(Number(v.id)) || 0;
+    return formatVehicle({ ...v, rentals: vRentals, revenueMtd }, configuredStatuses);
   });
 }
 
@@ -249,10 +294,13 @@ async function getVehicleById(id) {
     throw err;
   }
 
-  // Safely resolve active rental & driver without relational join crashes
-  const activeRental = await prisma.rentals.findFirst({
-    where: { vehicle_id: v.id, status: 'active' }
-  }).catch(() => null);
+  // Safely resolve active rental, driver, and MTD DB revenue without relational join crashes
+  const [activeRental, revenueMap] = await Promise.all([
+    prisma.rentals.findFirst({
+      where: { vehicle_id: v.id, status: 'active' }
+    }).catch(() => null),
+    getVehicleMtdRevenueMap([v.id])
+  ]);
 
   let driver = null;
   if (activeRental && activeRental.driver_id) {
@@ -264,7 +312,8 @@ async function getVehicleById(id) {
   return formatVehicle(
     {
       ...v,
-      rentals: activeRental ? [{ ...activeRental, drivers: driver }] : []
+      rentals: activeRental ? [{ ...activeRental, drivers: driver }] : [],
+      revenueMtd: revenueMap.get(Number(v.id)) || 0
     },
     configuredStatuses
   );
