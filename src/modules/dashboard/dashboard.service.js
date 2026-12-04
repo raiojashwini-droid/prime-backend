@@ -156,7 +156,8 @@ async function getDashboardData({ dateRange = 'This Month', vehicleFilter, drive
     activePolicies,
     upcomingCompliance,
     expiringDocuments,
-    targetSetting
+    targetSetting,
+    ledgerBalanceMap
   ] = await Promise.all([
     prisma.vehicles.groupBy({
       by: ['status'],
@@ -268,7 +269,8 @@ async function getDashboardData({ dateRange = 'This Month', vehicleFilter, drive
     }).catch(() => []),
     prisma.settings.findFirst({
       where: { setting_key: 'fleet_utilization_target' }
-    }).catch(() => null)
+    }).catch(() => null),
+    getDriverLedgerBalanceMap().catch(() => new Map())
   ]);
 
   const activeRentalsList = allRentals.filter((r) => r.status === 'active' || r.status === 'renewed');
@@ -425,7 +427,6 @@ async function getDashboardData({ dateRange = 'This Month', vehicleFilter, drive
     inDateRange(v.created_at, bounds.currentStart, bounds.currentEnd)
   ).length;
 
-  const ledgerBalanceMap = await getDriverLedgerBalanceMap(filteredDrivers.map((d) => Number(d.id)));
   const dueDrivers = filteredDrivers.filter((d) => (ledgerBalanceMap.get(Number(d.id))?.netBalance ?? 0) > 0);
   const outstandingBalances = Math.round(
     dueDrivers.reduce((sum, d) => sum + (ledgerBalanceMap.get(Number(d.id))?.netBalance ?? 0), 0)

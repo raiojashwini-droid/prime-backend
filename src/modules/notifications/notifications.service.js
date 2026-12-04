@@ -2,6 +2,10 @@ const prisma = require('../../config/prisma');
 const db = require('../../config/db');
 const auditService = require('../audit/audit.service');
 
+const ALERT_SYNC_TTL_MS = 30 * 1000;
+let _lastAlertSyncAt = 0;
+let _alertSyncInFlight = null;
+
 const RULE_CATEGORY_MAP = {
   overdue_payments: 'Financial',
   contract_ending: 'Operations',
@@ -274,37 +278,42 @@ async function updateNotificationSettings(payload = {}, userId = 1) {
     notes: 'Saved notification delivery channels, lead times, and deduplication window to MySQL.'
   }).catch(() => {});
 
+  _lastAlertSyncAt = 0;
   return getNotificationSettings();
 }
 
 /**
- * Evaluate real live MySQL records against active notification_rules and sync into alert_history
+ * Evaluate real live MySQL records against active notification_rules and sync into alert_history.
+ * Uses batched reads, no-op write skipping, an in-flight lock, and a 30s cooldown to avoid N+1 latency.
  */
-async function syncLiveAlerts() {
-  const [rules, dedupWindow] = await Promise.all([
-    prisma.notification_rules.findMany({ orderBy: { id: 'asc' } }),
-    getSettingValue('notification_dedup_window', '24 hours')
-  ]);
+async function syncLiveAlerts({ force = false } = {}) {
+  const nowMs = Date.now();
+  if (!force && nowMs - _lastAlertSyncAt < ALERT_SYNC_TTL_MS) {
+    return;
+  }
+  if (_alertSyncInFlight) {
+    return _alertSyncInFlight;
+  }
 
-  const ruleMap = new Map(rules.map((r) => [r.event_type, r]));
+  _alertSyncInFlight = runSyncLiveAlerts()
+    .then(() => {
+      _lastAlertSyncAt = Date.now();
+    })
+    .finally(() => {
+      _alertSyncInFlight = null;
+    });
+
+  return _alertSyncInFlight;
+}
+
+async function runSyncLiveAlerts() {
   const now = new Date();
   const todayStart = new Date(now.toISOString().split('T')[0]);
 
-  // Clean up orphaned demo seed RNT-2024-001 alert if that contract no longer exists
-  const staleDemoAlert = await prisma.alert_history.findFirst({
-    where: {
-      event_type: 'contract_expiry',
-      message: { contains: 'RNT-2024-001' }
-    }
-  }).catch(() => null);
-  if (staleDemoAlert) {
-    const rnt001 = await prisma.rentals.findFirst({ where: { contract_no: 'RNT-2024-001' } }).catch(() => null);
-    if (!rnt001) {
-      await prisma.alert_history.delete({ where: { id: staleDemoAlert.id } }).catch(() => {});
-    }
-  }
-
   const [
+    rules,
+    dedupWindow,
+    allAlertHistory,
     driversWithBalance,
     activeRentals,
     openTickets,
@@ -314,6 +323,9 @@ async function syncLiveAlerts() {
     insurancePolicies,
     openAccidents
   ] = await Promise.all([
+    prisma.notification_rules.findMany({ orderBy: { id: 'asc' } }),
+    getSettingValue('notification_dedup_window', '24 hours'),
+    prisma.alert_history.findMany({ orderBy: { id: 'desc' } }).catch(() => []),
     prisma.drivers.findMany({
       where: { archived_at: null, balance: { gt: 0 } },
       select: { id: true, first_name: true, last_name: true, balance: true, email: true }
@@ -353,6 +365,32 @@ async function syncLiveAlerts() {
       include: { vehicles: { select: { make: true, model: true, plate: true } } }
     }).catch(() => [])
   ]);
+
+  const ruleMap = new Map(rules.map((r) => [r.event_type, r]));
+
+  // Build in-memory lookup of newest existing alert per (event_type, entity_type, entity_id)
+  const existingByKey = new Map();
+  let staleDemoAlertId = null;
+  for (const row of allAlertHistory) {
+    if (
+      !staleDemoAlertId &&
+      row.event_type === 'contract_expiry' &&
+      String(row.message || '').includes('RNT-2024-001')
+    ) {
+      staleDemoAlertId = row.id;
+    }
+    const key = `${row.event_type}:${row.related_entity_type || ''}:${row.related_entity_id ?? ''}`;
+    if (!existingByKey.has(key)) {
+      existingByKey.set(key, row);
+    }
+  }
+
+  if (staleDemoAlertId) {
+    const hasDemoContract = activeRentals.some((r) => r.contract_no === 'RNT-2024-001');
+    if (!hasDemoContract) {
+      await prisma.alert_history.delete({ where: { id: staleDemoAlertId } }).catch(() => {});
+    }
+  }
 
   const candidates = [];
 
@@ -505,16 +543,12 @@ async function syncLiveAlerts() {
   }
 
   const cooldownMs = getCooldownMs(dedupWindow);
+  const toUpdate = [];
+  const toCreate = [];
 
   for (const c of candidates) {
-    const existing = await prisma.alert_history.findFirst({
-      where: {
-        event_type: c.event_type,
-        related_entity_type: c.related_entity_type,
-        related_entity_id: c.related_entity_id
-      },
-      orderBy: { id: 'desc' }
-    }).catch(() => null);
+    const key = `${c.event_type}:${c.related_entity_type || ''}:${c.related_entity_id ?? ''}`;
+    const existing = existingByKey.get(key) || null;
 
     if (existing) {
       const ageMs = now.getTime() - new Date(existing.created_at).getTime();
@@ -522,16 +556,19 @@ async function syncLiveAlerts() {
         cooldownMs === Infinity ? !existing.resolved_at : ageMs < cooldownMs;
 
       if (!existing.resolved_at) {
-        // Keep active alert title/message fresh with live DB numbers
-        await prisma.alert_history.update({
-          where: { id: existing.id },
-          data: {
+        // Only write to DB if alert text/severity actually changed
+        const changed =
+          existing.title !== c.title ||
+          existing.severity !== c.severity ||
+          (existing.message || '') !== (c.message || '');
+        if (changed) {
+          toUpdate.push({
+            id: existing.id,
             title: c.title,
             severity: c.severity,
-            message: c.message,
-            updated_at: now
-          }
-        }).catch(() => {});
+            message: c.message
+          });
+        }
         continue;
       }
 
@@ -540,17 +577,39 @@ async function syncLiveAlerts() {
       }
     }
 
-    await prisma.alert_history.create({
-      data: {
-        rule_id: c.rule ? c.rule.id : null,
-        event_type: c.event_type,
-        title: c.title,
-        severity: c.severity,
-        message: c.message,
-        related_entity_type: c.related_entity_type,
-        related_entity_id: c.related_entity_id
-      }
-    }).catch(() => {});
+    toCreate.push({
+      rule_id: c.rule ? c.rule.id : null,
+      event_type: c.event_type,
+      title: c.title,
+      severity: c.severity,
+      message: c.message,
+      related_entity_type: c.related_entity_type,
+      related_entity_id: c.related_entity_id
+    });
+  }
+
+  const writeTasks = [];
+  if (toCreate.length > 0) {
+    writeTasks.push(
+      prisma.alert_history.createMany({ data: toCreate }).catch(() => {})
+    );
+  }
+  for (const u of toUpdate) {
+    writeTasks.push(
+      prisma.alert_history.update({
+        where: { id: u.id },
+        data: {
+          title: u.title,
+          severity: u.severity,
+          message: u.message,
+          updated_at: now
+        }
+      }).catch(() => {})
+    );
+  }
+
+  if (writeTasks.length > 0) {
+    await Promise.all(writeTasks);
   }
 }
 
