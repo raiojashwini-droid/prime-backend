@@ -1,4 +1,5 @@
 const db = require('../../config/db');
+const { getDriverLedgerBalanceMap } = require('./ledgerBalance.helper');
 
 function safeParseJson(data, fallback = {}) {
   if (!data) return fallback;
@@ -960,10 +961,14 @@ async function getAccountingStats() {
   const curProfit = curRev - curExp;
   const prevProfit = prevRev - prevExp;
 
-  // Pending AR: Unsettled invoices
+  // Pending AR: Unsettled invoices + real ledger driver balances
+  const ledgerBalanceMap = await getDriverLedgerBalanceMap(dbDrivers.map((d) => Number(d.id)));
+  const dueDriversList = dbDrivers.filter((d) => (ledgerBalanceMap.get(Number(d.id))?.netBalance ?? 0) > 0);
   const openInvoices = invoices.filter((i) => i.status === 'Pending' || i.status === 'Overdue' || i.status === 'Partial');
   const totalPendingAR = openInvoices.reduce((sum, i) => sum + Number(i.balance || i.total || 0), 0);
-  const driverBalancesAR = dbDrivers.filter((d) => Number(d.balance || 0) > 0).reduce((s, d) => s + Number(d.balance || 0), 0);
+  const driverBalancesAR = Math.round(
+    dueDriversList.reduce((s, d) => s + (ledgerBalanceMap.get(Number(d.id))?.netBalance ?? 0), 0) * 100
+  ) / 100;
 
   // Escrow Liabilities: Customer deposits held in escrow (Account 2100)
   const activeDeposits = deposits.filter((d) => d.status !== 'Refunded / Released' && d.status !== 'Reversed' && d.status !== 'Reversed & Offset');
@@ -977,8 +982,12 @@ async function getAccountingStats() {
       return s + Number(meta.loanAmount || 0);
     }, 0)
   );
-  const collectedPayments = payments.filter((p) => p.status !== 'Reversed').reduce((s, p) => s + Number(p.amount || 0), 0);
-  const refundsOut = refunds.filter((r) => r.status !== 'Reversed').reduce((s, r) => s + Number(r.amount || 0), 0);
+  const collectedPayments = payments
+    .filter((p) => p.status !== 'Reversed' && p.status !== 'Reversed & Offset' && (p.status === 'Paid' || p.status === 'Cleared'))
+    .reduce((s, p) => s + Number(p.amount || 0), 0);
+  const refundsOut = refunds
+    .filter((r) => r.status !== 'Reversed' && r.status !== 'Reversed & Offset')
+    .reduce((s, r) => s + Number(r.amount || 0), 0);
   const paidExpensesTotal = activePayables.filter((p) => p.status === 'Paid').reduce((s, p) => s + Number(p.amount || 0), 0);
   const netCashOperating = collectedPayments + totalEscrowLiability - refundsOut - paidExpensesTotal;
 
@@ -1009,7 +1018,7 @@ async function getAccountingStats() {
       invoices: invoices.length,
       openInvoices: openInvoices.length,
       deposits: activeDeposits.length,
-      dueDrivers: dbDrivers.filter((d) => Number(d.balance || 0) > 0).length
+      dueDrivers: dueDriversList.length
     }
   };
 }

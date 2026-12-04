@@ -1,4 +1,5 @@
 const prisma = require('../../config/prisma');
+const { getDriverLedgerBalanceMap } = require('../accounting/ledgerBalance.helper');
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -261,8 +262,9 @@ async function getReportsData({ dateRange = 'YTD', vehicleId = 'All' } = {}) {
     ? new Set(scopedRentals.map((r) => Number(r.driver_id)))
     : new Set(dbDrivers.map((d) => Number(d.id)));
 
-  const driversWithAR = dbDrivers.filter((d) => scopedDriverIds.has(Number(d.id)) && Number(d.balance || 0) > 0);
-  const driverAR = Math.round(driversWithAR.reduce((s, d) => s + Number(d.balance || 0), 0));
+  const ledgerBalanceMap = await getDriverLedgerBalanceMap(dbDrivers.map((d) => Number(d.id)));
+  const driversWithAR = dbDrivers.filter((d) => scopedDriverIds.has(Number(d.id)) && (ledgerBalanceMap.get(Number(d.id))?.netBalance ?? 0) > 0);
+  const driverAR = Math.round(driversWithAR.reduce((s, d) => s + (ledgerBalanceMap.get(Number(d.id))?.netBalance ?? 0), 0));
   const invoicesAR = Math.round(openInvoices.reduce((s, i) => s + Number(i.balance || 0), 0));
   const realAR = openInvoices.length > 0 ? Math.max(invoicesAR, driverAR) : driverAR;
 
@@ -426,10 +428,14 @@ async function getReportsData({ dateRange = 'YTD', vehicleId = 'All' } = {}) {
       agingMap[bucket].receivables += Number(inv.balance || 0);
     });
   } else {
-    // Use open driver balances aged by oldest open charge / open toll due_date / driver updated_at
+    // Use open real ledger driver balances aged by oldest open charge / open toll due_date / driver updated_at
     driversWithAR.forEach((d) => {
       const dId = Number(d.id);
-      const dCharges = activeCharges.filter((c) => Number(c.driver_id) === dId);
+      const dCharges = activeCharges.filter((c) => {
+        if (Number(c.driver_id) === dId) return true;
+        const r = c.rental_id ? rentalMap.get(Number(c.rental_id)) : null;
+        return Boolean(r && Number(r.driver_id) === dId);
+      });
       const dTollsDue = dbTolls.filter((t) => Number(t.driver_id) === dId && Number(t.balance || 0) > 0 && t.due_date);
       let refDate = d.updated_at || d.created_at || now;
       if (dTollsDue.length > 0) {
@@ -439,7 +445,7 @@ async function getReportsData({ dateRange = 'YTD', vehicleId = 'All' } = {}) {
       }
       const daysPast = Math.floor((now.getTime() - new Date(refDate).getTime()) / 86400000);
       const bucket = getAgingBucket(daysPast);
-      agingMap[bucket].receivables += Number(d.balance || 0);
+      agingMap[bucket].receivables += Number(ledgerBalanceMap.get(dId)?.netBalance ?? 0);
     });
   }
 
@@ -467,12 +473,7 @@ async function getReportsData({ dateRange = 'YTD', vehicleId = 'All' } = {}) {
       const dRental = dbRentals.find((r) => Number(r.driver_id) === dId && (r.status === 'active' || r.status === 'renewed'))
         || dbRentals.find((r) => Number(r.driver_id) === dId);
       const v = dRental ? vehicleMap.get(Number(dRental.vehicle_id)) : null;
-      const dLedgerCharges = Math.round(
-        activeCharges.filter((c) => Number(c.driver_id) === dId).reduce((s, c) => s + Number(c.amount || 0), 0)
-      );
-      const dLedgerPayments = Math.round(
-        dbLedger.filter((l) => Number(l.driver_id) === dId && l.entry_type === 'payment').reduce((s, l) => s + Number(l.amount || 0), 0)
-      );
+      const balEntry = ledgerBalanceMap.get(dId) || { charges: 0, payments: 0, netBalance: 0 };
 
       return {
         id: `DRV-${String(dId).padStart(3, '0')}`,
@@ -481,9 +482,9 @@ async function getReportsData({ dateRange = 'YTD', vehicleId = 'All' } = {}) {
         contract: dRental ? dRental.contract_no : 'No Active Lease',
         vehicle: v ? `${v.make} ${v.model} (${v.plate})` : 'Unassigned',
         weeklyRate: dRental ? Math.round(Number(dRental.weekly_rate || 0)) : 0,
-        totalCharged: dLedgerCharges,
-        totalPaid: dLedgerPayments,
-        outstandingBalance: Math.round(Number(d.balance || 0)),
+        totalCharged: Math.round(balEntry.charges),
+        totalPaid: Math.round(balEntry.payments),
+        outstandingBalance: Math.round(balEntry.netBalance),
         depositBalance: Math.round(Number(d.deposit_held || 0)),
         status: d.status === 'active' ? 'Active' : (d.status || 'Inactive')
       };
